@@ -37,8 +37,16 @@ internal class RuntimeShaderCacheImpl : RuntimeShaderCache {
 
     private val lock = SynchronizedObject()
     private val runtimeShaders = mutableMapOf<String, RuntimeShader>()
+    private val sourceBytesByKey = mutableMapOf<String, Int>()
 
     override fun obtainRuntimeShader(key: String, string: String): RuntimeShader = synchronized(lock) {
-        runtimeShaders.getOrPut(key) { RuntimeShader(string) }
+        runtimeShaders.getOrPut(key) {
+            sourceBytesByKey[key] = string.encodeToByteArray().size
+            RuntimeShader(string)
+        }
+    }
+
+    internal fun snapshotCompiledSourceBytes(): Map<String, Int> = synchronized(lock) {
+        sourceBytesByKey.toMap()
     }
 }

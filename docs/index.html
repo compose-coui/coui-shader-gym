@@ -275,8 +275,9 @@
       <h2>Single-Command Headless Inner Loop</h2>
       <p>
         Runs deterministically on headless Linux, macOS, or Windows (JDK 21+, zero physical GPU or emulator required).
-        Continuous integration on <code>ubuntu-latest</code> verifies all 36 desktop tests and compiles all 7 lowered
-        Vulkan GLSL 450 fragment shaders via <code>glslangValidator -V</code>.
+        Continuous integration on <code>ubuntu-latest</code> verifies all 39 desktop tests, compiles all 8 lowered
+        Vulkan GLSL 450 fragment shaders via <code>glslangValidator -V</code> + <code>spirv-opt -O</code>, and publishes
+        Arm <code>malioc</code> (<code>Mali-G710</code>) static register/cycle tables to GitHub Actions Step Summary.
       </p>
       <pre><code>git clone https://github.com/compose-coui/coui-shader-gym.git
 cd coui-shader-gym
@@ -284,9 +285,10 @@ cd coui-shader-gym
 # Fail-closed grading for Task T1 (FP16/FTZ &amp; zero-alpha soundness):
 ./gradlew gymVerify -PstrictTaskT1=true</code></pre>
       <ul>
-        <li><code>BlurShaderRenderTest</code>: headless Skia <code>Surface.makeRasterN32Premul</code> readback checking separable Gaussian blur against FP64 analytical convolution (<code>max &Delta;RGB &le; 2/255</code>, <code>PSNR &ge; 50 dB</code>, gradient-energy ratio <code>[0.90, 1.10]</code>), noise-disabled progressive anti-banding (<code>max |d&sup2;I/dy&sup2;| &le; 0.035</code>), Skiko vs. Android DAG parity (<code>&le; 1/255</code> across <code>curve &isin; {0.8, 1.0, 1.8}</code>), CIE Lab mode 107 (<code>&Delta;E2000 P99 &lt; 0.5</code>), and mutable cache key isolation.</li>
+        <li><code>BlurShaderRenderTest</code>: headless Skia <code>Surface.makeRasterN32Premul</code> readback checking separable Gaussian blur against FP64 analytical convolution (<code>max &Delta;RGB &le; 2/255</code>, <code>PSNR &ge; 50 dB</code>, gradient-energy ratio <code>[0.90, 1.10]</code>), noise-disabled progressive anti-banding (<code>max |d&sup2;I/dy&sup2;| &le; 0.035</code>), Skiko vs. Android DAG parity (<code>&le; 1/255</code> across <code>curve &isin; {0.8, 1.0, 1.8}</code>), end-to-end <code>createProgressiveStackEffect + postBlend</code> CIE Lab fidelity (<code>&Delta;E2000 P99 &lt; 0.50</code> vs. frozen two-pass ref and <code>P99 &lt; 0.60</code> vs. independent FP64 D65 oracle), and mutable cache key isolation.</li>
+        <li><code>ShaderVariantBudgetTest</code> (<code>v0.2.0</code>): hard PSO &amp; footprint bounds across <code>exp &isin; {0..4}</code> &times; <code>curve</code> &times; standard/Lab <code>postBlend</code> (<code>&le; 8</code> keys, <code>&le; 28 KiB</code> single kernel, <code>&le; 64 KiB</code> total SkSL source, <code>&le; 256</code> auxiliary CPU LUT texels).</li>
         <li><code>Fp16FtzNumericalAuditTest</code>: IEEE-754 binary16+FTZ software audit detecting subnormal flush-to-zero, zero-alpha NaN paths, and unsafe SFU <code>pow</code> calls.</li>
-        <li><code>SkslLoweringCheckTest</code>: deterministic SkSL/AGSL lowering to Vulkan GLSL 450 (<code>build/lowered-glsl/*.frag</code>) with automatic <code>glslangValidator -V</code> and Arm <code>malioc</code> execution when available on <code>PATH</code>.</li>
+        <li><code>SkslLoweringCheckTest</code> (<code>v0.2.0</code>): deterministic SkSL/AGSL lowering to Vulkan GLSL 450 across 8 core kernels (<code>build/lowered-glsl/*.frag</code>) with <code>glslangValidator -V</code>, <code>spirv-val</code>, <code>spirv-opt -O</code>, <code>spirv-dis</code> IR metrics, and Arm <code>malioc</code> (<code>Mali-G710</code>) static register/cycle/spill analysis exported to <code>static-cost-report.md</code>.</li>
         <li><code>SquircleShaderRenderTest</code> &amp; <code>LayerBackdrop*Test</code>: analytic superellipse coverage (<code>&lt; 0.15</code>), 60-step diagonal bisection (<code>&lt; 0.25 px</code>), and backdrop recording/self-sampling guards.</li>
       </ul>
     </section>

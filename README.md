@@ -32,9 +32,11 @@ What `gymVerify` runs:
   - Noise-disabled (`in_noise = 0`) progressive blur monotonicity & second-derivative anti-banding gate (`max |d²I/dy²| <= 0.035`)
   - Dual-backend progressive stack parity: Skiko 4-input `PROGRESSIVE_COMPOSITE_SHADER` vs. Skia emulation of Android's single-input `BlendMode.SRC_OVER` DAG (`max ΔRGB <= 1/255` across `curve ∈ {0.8, 1.0, 1.8}`)
   - Standard `SrcOver` (`max ΔRGB <= 1/255`) and extended CIE Lab mode `107` (`ΔE2000 P99 < 0.5`) against FP64 D65 reference
+  - **v0.2.0 End-to-end `createProgressiveStackEffect + postBlend` CIE Lab fidelity gate** (`exp ∈ {0, 1}`, `curve ∈ {0.8, 1.0, 1.8}`): `ΔE2000 P99 < 0.50` vs. frozen two-pass Skia reference and `P99 < 0.60` vs. independent FP64 D65 oracle (blocking 8-bit N32 rounding hacks)
   - Mutable `RuntimeShaderCache` key isolation across H/V and downscale levels
+- **`ShaderVariantBudgetTest` (v0.2.0)**: hard PSO & memory bounds across the full `exp ∈ {0..4}` × `curve` × standard/Lab `postBlend` sweep (`<= 8` distinct shader keys, `<= 28 KiB` single kernel source, `<= 64 KiB` total workload source, `<= 256` texels for auxiliary CPU LUTs)
 - `Fp16FtzNumericalAuditTest`: IEEE-754 binary16+FTZ audit (run `-PstrictTaskT1=true` to grade Task T1 fail-closed)
-- `SkslLoweringCheckTest`: Deterministic SkSL -> Vulkan GLSL 450 lowering (`build/lowered-glsl/*.frag`) + automatic `glslangValidator -V` and `malioc --vulkan --spirv --fragment` execution when present on `PATH`
+- **`SkslLoweringCheckTest` (v0.2.0)**: Deterministic SkSL -> Vulkan GLSL 450 lowering for 8 core kernels (`build/lowered-glsl/*.frag`), `glslangValidator -V` + `spirv-val` + `spirv-opt -O` + `spirv-dis` IR metrics, and Arm `malioc` (`Mali-G710`) static register/cycle/spill analysis exported to `build/lowered-glsl/static-cost-report.md` (published directly to GitHub Actions Step Summary)
 - Existing `SquircleShaderRenderTest` (4,000-sample `AnalyticCorner` coverage `< 0.15` + 60-step diagonal bisection `< 0.25 px`), `LayerBackdropRecordingTest`, and `LayerBackdropSelfSamplingTest`
 
 ---

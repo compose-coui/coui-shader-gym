@@ -7,14 +7,62 @@ on:
 jobs:
   gym-verify:
     runs-on: ubuntu-latest
+    env:
+      ARM_STUDIO_VERSION: "2026.5"
+      MALIOC_CORE: "Mali-G710"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
-      - name: Install glslangValidator for SPIR-V static validation
-        run: sudo apt-get update && sudo apt-get install -y glslang-tools
-      - name: Run headless Skia, numerical, and SkSL-to-SPIR-V lowering suite
+
+      - name: Install glslangValidator and SPIR-V tools
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools
+
+      - name: Restore cached Arm Mali Offline Compiler (malioc)
+        id: cache-malioc
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/malioc
+          key: malioc-${{ env.ARM_STUDIO_VERSION }}-linux-x86_64
+
+      - name: Download and extract malioc from Arm Performance Studio (on cache miss)
+        if: steps.cache-malioc.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/malioc"
+          URL="https://artifacts.tools.arm.com/arm-performance-studio/${ARM_STUDIO_VERSION}/Arm_Performance_Studio_${ARM_STUDIO_VERSION}_linux_x86-64.tgz"
+          echo "Fetching mali_offline_compiler from ${URL}"
+          curl -fsSL "$URL" | tar -xz -C "$HOME/.local/malioc" --wildcards '*mali_offline_compiler*'
+
+      - name: Register malioc on PATH and verify version
+        run: |
+          MALIOC_BIN="$(find "$HOME/.local/malioc" -name malioc -type f | head -n 1)"
+          if [ -z "$MALIOC_BIN" ]; then
+            echo "ERROR: malioc binary not found after extraction"
+            exit 1
+          fi
+          chmod +x "$MALIOC_BIN"
+          MALIOC_DIR="$(dirname "$MALIOC_BIN")"
+          echo "$MALIOC_DIR" >> "$GITHUB_PATH"
+          "$MALIOC_BIN" --version
+
+      - name: Run headless Skia, numerical, variant budget, SPIR-V, and malioc suite
         run: ./gradlew gymVerify --no-daemon --console=plain
+
+      - name: Publish static SPIR-V & malioc report to Step Summary
+        if: always()
+        run: |
+          REPORT="coui-blur/build/lowered-glsl/static-cost-report.md"
+          if [ -f "$REPORT" ]; then
+            cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload lowered GLSL, SPIR-V, and malioc artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-shader-analysis
+          path: coui-blur/build/lowered-glsl/
+          retention-days: 14

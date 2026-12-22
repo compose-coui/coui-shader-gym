@@ -4,6 +4,7 @@ package io.github.suqi8.coui.kmp.blur
 
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.skiaImageFilter
 import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_EXTENDED
 import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_EXTENDED_RAMP
 import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_STANDARD
@@ -11,12 +12,16 @@ import io.github.suqi8.coui.kmp.blur.internal.BLUR_RADIUS_TO_SIGMA
 import io.github.suqi8.coui.kmp.blur.internal.BLUR_SHADER_BY_TAP
 import io.github.suqi8.coui.kmp.blur.internal.MAX_BLUR_TAPS
 import io.github.suqi8.coui.kmp.blur.internal.PROGRESSIVE_COMPOSITE_SHADER
+import io.github.suqi8.coui.kmp.blur.internal.PROGRESSIVE_LEVEL_FRACTION_0
+import io.github.suqi8.coui.kmp.blur.internal.PROGRESSIVE_LEVEL_FRACTION_1
+import io.github.suqi8.coui.kmp.blur.internal.PROGRESSIVE_LEVEL_FRACTION_2
 import io.github.suqi8.coui.kmp.blur.internal.PROGRESSIVE_LEVEL_MASK_SHADER
 import io.github.suqi8.coui.kmp.blur.internal.UNPREMUL_SHADER
 import io.github.suqi8.coui.kmp.blur.internal.adjustedVarianceForExp
 import io.github.suqi8.coui.kmp.blur.internal.buildProgressiveBlurShader
 import io.github.suqi8.coui.kmp.blur.internal.computeBlurParamsInto
 import io.github.suqi8.coui.kmp.blur.internal.createBlurEffect
+import io.github.suqi8.coui.kmp.blur.internal.createProgressiveStackEffect
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.FilterTileMode
@@ -487,6 +492,305 @@ class BlurShaderRenderTest {
         val maxDe = deltaEs.last()
         println("METRIC blend_cie_lab_107: meanDE2000=%.4f p99DE2000=%.4f maxDE2000=%.4f".format(meanDe, p99De, maxDe))
         assertTrue(p99De < 0.5, "CIE Lab mode 107 P99 ΔE2000=$p99De >= 0.5")
+    }
+
+    @Test
+    fun progressiveStackPostBlendCieLabFidelityGate() {
+        // v0.2.0 hard gate: tests the real production createProgressiveStackEffect + CIE Lab postBlend
+        // pipeline against an independent FP64 mathematical reference (blocking fused shaders that
+        // inject artificial 8-bit N32 rounding to pass pairwise backend checks at the cost of Lab drift).
+        val w = 128
+        val h = 128
+        val src = makeColorfulPatternImage(w, h)
+        val radius = 24f
+        val sigma = radius * BLUR_RADIUS_TO_SIGMA
+        val impliedBox = floatArrayOf(0f, 3.0265f, 7.5625f, 9.0f, 202.696f)
+
+        val labColor = Color(0.65f, 0.50f, 0.40f, 0.50f)
+        val tintColor = Color(0.20f, 0.40f, 0.70f, 0.30f)
+        val labR = labColor.red
+        val labG = labColor.green
+        val labB = labColor.blue
+        val labA = labColor.alpha
+        val tintR = tintColor.red
+        val tintG = tintColor.green
+        val tintB = tintColor.blue
+        val tintA = tintColor.alpha
+        val postBlend = BlurColors(
+            blendColors = listOf(
+                BlendColorEntry(labColor, BlurBlendMode.LinearLightLab),
+                BlendColorEntry(tintColor, BlurBlendMode.SrcOver),
+            ),
+        )
+
+        val scope = object : BackdropEffectScopeImpl() {
+            override val shape = androidx.compose.ui.graphics.RectangleShape
+            override fun isCapturedByAncestor(backdrop: LayerBackdrop): Boolean = false
+        }
+
+        fun levelSigma(exp: Int, fraction: Float): Float {
+            val ds = 1 shl exp
+            val target = sigma * fraction
+            if (target <= 0f) return 0f
+            val residual = (target * target - impliedBox[exp]) / (ds * ds)
+            return if (residual > 0.01f) sqrt(residual) else 0f
+        }
+
+        fun renderBlurLevel(s: Float): Bitmap {
+            if (s <= 0f) {
+                val surf = Surface.makeRasterN32Premul(w, h)
+                surf.canvas.drawImage(src, 0f, 0f, Paint())
+                return Bitmap().apply {
+                    allocN32Pixels(w, h)
+                    surf.readPixels(this, 0, 0)
+                }
+            }
+            return renderWithFilter(src, ImageFilter.makeBlur(s, s, FilterTileMode.CLAMP, null, null))
+        }
+
+        fun smoothstep(t: Double): Double = t * t * (3.0 - 2.0 * t)
+        fun mix(a: Double, b: Double, t: Double): Double = a + (b - a) * t
+
+        // Frozen canonical two-pass SkSL reference (independent of editable production Shaders.kt).
+        val refCompEffect = RuntimeEffect.makeForShader(
+            """
+            uniform shader clearChild;
+            uniform shader blur0;
+            uniform shader blur1;
+            uniform shader blur2;
+            uniform float2 in_gradAxis;
+            uniform float2 in_gradBand;
+            uniform float in_curve;
+            half4 main(float2 xy) {
+                float p = dot(xy, in_gradAxis);
+                float raw = clamp((p - in_gradBand.x) / (in_gradBand.y - in_gradBand.x), 0.0, 1.0);
+                raw = pow(raw, in_curve);
+                float pos = raw * 3.0;
+                half4 color;
+                if (pos < 1.0) {
+                    float f = pos * pos * (3.0 - 2.0 * pos);
+                    color = mix(blur0.eval(xy), blur1.eval(xy), f);
+                } else if (pos < 2.0) {
+                    float f = pos - 1.0;
+                    f = f * f * (3.0 - 2.0 * f);
+                    color = mix(blur1.eval(xy), blur2.eval(xy), f);
+                } else {
+                    float f = pos - 2.0;
+                    f = f * f * (3.0 - 2.0 * f);
+                    color = mix(blur2.eval(xy), clearChild.eval(xy), f);
+                }
+                if (color.a > 0.0039) return half4(color.rgb / color.a, 1.0);
+                return color;
+            }
+            """.trimIndent(),
+        )
+        val refBlendRampEffect = RuntimeEffect.makeForShader(
+            """
+            uniform shader child;
+            uniform float4 uLabLayer;
+            uniform float4 uTintLayer;
+            uniform float2 in_gradAxis;
+            uniform float2 in_gradBand;
+            uniform float in_curve;
+
+            float3 rgb2labRef(float3 c) {
+                float3 lin = float3(
+                    c.r > 0.04045 ? pow((c.r + 0.055) / 1.055, 2.4) : c.r / 12.92,
+                    c.g > 0.04045 ? pow((c.g + 0.055) / 1.055, 2.4) : c.g / 12.92,
+                    c.b > 0.04045 ? pow((c.b + 0.055) / 1.055, 2.4) : c.b / 12.92
+                ) * 100.0;
+                float x = (lin.r * 0.4124 + lin.g * 0.3576 + lin.b * 0.1805) / 95.047;
+                float y = (lin.r * 0.2126 + lin.g * 0.7152 + lin.b * 0.0722) / 100.0;
+                float z = (lin.r * 0.0193 + lin.g * 0.1192 + lin.b * 0.9505) / 108.883;
+                x = x > 0.008856 ? pow(x, 1.0 / 3.0) : 7.787 * x + 16.0 / 116.0;
+                y = y > 0.008856 ? pow(y, 1.0 / 3.0) : 7.787 * y + 16.0 / 116.0;
+                z = z > 0.008856 ? pow(z, 1.0 / 3.0) : 7.787 * z + 16.0 / 116.0;
+                return float3(116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z));
+            }
+            float3 lab2rgbRef(float3 lab) {
+                float y = (lab.x + 16.0) / 116.0;
+                float x = lab.y / 500.0 + y;
+                float z = y - lab.z / 200.0;
+                float x3 = x * x * x;
+                float y3 = y * y * y;
+                float z3 = z * z * z;
+                x = (x3 > 0.008856 ? x3 : (x - 16.0 / 116.0) / 7.787) * 0.95047;
+                y = (y3 > 0.008856 ? y3 : (y - 16.0 / 116.0) / 7.787);
+                z = (z3 > 0.008856 ? z3 : (z - 16.0 / 116.0) / 7.787) * 1.08883;
+                float3 rgb = float3(
+                    x * 3.2406 + y * -1.5372 + z * -0.4986,
+                    x * -0.9689 + y * 1.8758 + z * 0.0415,
+                    x * 0.0557 + y * -0.2040 + z * 1.0570
+                );
+                rgb = float3(
+                    rgb.r > 0.0031308 ? 1.055 * pow(rgb.r, 1.0 / 2.4) - 0.055 : 12.92 * rgb.r,
+                    rgb.g > 0.0031308 ? 1.055 * pow(rgb.g, 1.0 / 2.4) - 0.055 : 12.92 * rgb.g,
+                    rgb.b > 0.0031308 ? 1.055 * pow(rgb.b, 1.0 / 2.4) - 0.055 : 12.92 * rgb.b
+                );
+                return clamp(rgb, 0.0, 1.0);
+            }
+            float llRef(float b, float s) {
+                return s < 0.5 ? max(b + 2.0 * s - 1.0, 0.0) : min(b + 2.0 * (s - 0.5), 1.0);
+            }
+            half4 main(float2 xy) {
+                float4 src = float4(child.eval(xy));
+                float3 dst = src.a > 0.0001 ? src.rgb / src.a : float3(0.0);
+                float3 lDst = rgb2labRef(dst);
+                float3 lSrc = rgb2labRef(uLabLayer.rgb);
+                float3 nDst = float3(lDst.x / 100.0, (lDst.y + 128.0) / 255.0, (lDst.z + 128.0) / 255.0);
+                float3 nSrc = float3(lSrc.x / 100.0, (lSrc.y + 128.0) / 255.0, (lSrc.z + 128.0) / 255.0);
+                float3 blended = lab2rgbRef(float3(
+                    llRef(nDst.x, nSrc.x) * 100.0,
+                    llRef(nDst.y, nSrc.y) * 255.0 - 128.0,
+                    llRef(nDst.z, nSrc.z) * 255.0 - 128.0
+                ));
+                float3 afterLab = mix(dst, blended, uLabLayer.a);
+                float3 afterTint = uTintLayer.rgb * uTintLayer.a + (1.0 - uTintLayer.a) * afterLab;
+                float p = dot(xy, in_gradAxis);
+                float raw = clamp((p - in_gradBand.x) / (in_gradBand.y - in_gradBand.x), 0.0, 1.0);
+                raw = pow(raw, in_curve);
+                float w = 1.0 - raw;
+                float rampW = w * w * (3.0 - 2.0 * w);
+                return half4(mix(src.rgb, afterTint, rampW), 1.0);
+            }
+            """.trimIndent(),
+        )
+
+        for (exp in listOf(0, 1)) {
+            val ds = 1 shl exp
+            val compW = (w * ds).toFloat()
+            val compH = (h * ds).toFloat()
+            val startFrac = 0.1f
+            val endFrac = 0.9f
+            val projFull = (startFrac * compH) / ds
+            val projZero = (endFrac * compH) / ds
+
+            val s0 = levelSigma(exp, PROGRESSIVE_LEVEL_FRACTION_0)
+            val s1 = levelSigma(exp, PROGRESSIVE_LEVEL_FRACTION_1)
+            val s2 = levelSigma(exp, PROGRESSIVE_LEVEL_FRACTION_2)
+            val b0 = renderBlurLevel(s0)
+            val b1 = renderBlurLevel(s1)
+            val b2 = renderBlurLevel(s2)
+            val bClear = if (exp == 0) renderBlurLevel(0f) else b2
+
+            fun blurFilter(s: Float): ImageFilter? =
+                if (s <= 0f) null else ImageFilter.makeBlur(s, s, FilterTileMode.CLAMP, null, null)
+
+            for (curve in listOf(0.8f, 1.0f, 1.8f)) {
+                val prodEffect = createProgressiveStackEffect(
+                    radiusX = radius,
+                    radiusY = radius,
+                    exp = exp,
+                    padding = 0f,
+                    compW = compW,
+                    compH = compH,
+                    angleDeg = 90f,
+                    startFraction = startFrac,
+                    endFraction = endFrac,
+                    curve = curve,
+                    preEffect = null,
+                    postEffect = null,
+                    postBlend = postBlend,
+                    scope = scope,
+                )
+                assertTrue(prodEffect != null, "Expected non-null progressive effect for exp=$exp curve=$curve")
+                val actualBmp = renderWithFilter(src, prodEffect.skiaImageFilter)
+
+                // Frozen canonical two-pass Skia reference (blocks fused shaders drifting > 0.5 ΔE2000).
+                val refBlur2 = blurFilter(s2)
+                val refComp = ImageFilter.makeRuntimeShader(
+                    RuntimeShaderBuilder(refCompEffect).apply {
+                        uniform("in_gradAxis", 0f, 1f)
+                        uniform("in_gradBand", projFull, projZero)
+                        uniform("in_curve", curve)
+                    },
+                    arrayOf("clearChild", "blur0", "blur1", "blur2"),
+                    arrayOf(if (exp == 0) null else refBlur2, blurFilter(s0), blurFilter(s1), refBlur2),
+                )
+                val refBlend = ImageFilter.makeRuntimeShader(
+                    RuntimeShaderBuilder(refBlendRampEffect).apply {
+                        uniform("uLabLayer", labR, labG, labB, labA)
+                        uniform("uTintLayer", tintR, tintG, tintB, tintA)
+                        uniform("in_gradAxis", 0f, 1f)
+                        uniform("in_gradBand", projFull, projZero)
+                        uniform("in_curve", curve)
+                    },
+                    "child",
+                    null,
+                )
+                val refTwoPassBmp = renderWithFilter(src, ImageFilter.makeCompose(refBlend, refComp))
+
+                val deltaEsOracle = DoubleArray(w * h)
+                val deltaEsTwoPass = DoubleArray(w * h)
+                var idx = 0
+                for (y in 0 until h) {
+                    val py = y + 0.5
+                    val rawLinear = ((py - projFull) / (projZero - projFull)).coerceIn(0.0, 1.0)
+                    val raw = rawLinear.pow(curve.toDouble())
+                    val pos = raw * 3.0
+                    val rampW = smoothstep(1.0 - raw)
+
+                    for (x in 0 until w) {
+                        val (cA, cB, f) = when {
+                            pos < 1.0 -> Triple(b0.getColor(x, y), b1.getColor(x, y), smoothstep(pos))
+                            pos < 2.0 -> Triple(b1.getColor(x, y), b2.getColor(x, y), smoothstep(pos - 1.0))
+                            else -> Triple(b2.getColor(x, y), bClear.getColor(x, y), smoothstep(pos - 2.0))
+                        }
+                        val baseR = mix(SkColor.getR(cA) / 255.0, SkColor.getR(cB) / 255.0, f)
+                        val baseG = mix(SkColor.getG(cA) / 255.0, SkColor.getG(cB) / 255.0, f)
+                        val baseB = mix(SkColor.getB(cA) / 255.0, SkColor.getB(cB) / 255.0, f)
+
+                        val labRgb = refBlendLinearLightLab(
+                            labR.toDouble(),
+                            labG.toDouble(),
+                            labB.toDouble(),
+                            labA.toDouble(),
+                            baseR,
+                            baseG,
+                            baseB,
+                        )
+                        val tintRgb = doubleArrayOf(
+                            tintR * tintA + (1.0 - tintA) * labRgb[0],
+                            tintG * tintA + (1.0 - tintA) * labRgb[1],
+                            tintB * tintA + (1.0 - tintA) * labRgb[2],
+                        )
+                        val refR = mix(baseR, tintRgb[0], rampW).coerceIn(0.0, 1.0)
+                        val refG = mix(baseG, tintRgb[1], rampW).coerceIn(0.0, 1.0)
+                        val refB = mix(baseB, tintRgb[2], rampW).coerceIn(0.0, 1.0)
+
+                        val act = actualBmp.getColor(x, y)
+                        val twoPass = refTwoPassBmp.getColor(x, y)
+                        val labOracle = rgb2lab64(refR, refG, refB)
+                        val labTwoPass = rgb2lab64(SkColor.getR(twoPass) / 255.0, SkColor.getG(twoPass) / 255.0, SkColor.getB(twoPass) / 255.0)
+                        val labAct = rgb2lab64(SkColor.getR(act) / 255.0, SkColor.getG(act) / 255.0, SkColor.getB(act) / 255.0)
+                        deltaEsOracle[idx] = ciede2000(labOracle, labAct)
+                        deltaEsTwoPass[idx] = ciede2000(labTwoPass, labAct)
+                        idx++
+                    }
+                }
+                deltaEsOracle.sort()
+                deltaEsTwoPass.sort()
+                val p99Idx = (deltaEsOracle.size * 0.99).toInt().coerceAtMost(deltaEsOracle.size - 1)
+                val meanOracle = deltaEsOracle.average()
+                val p99Oracle = deltaEsOracle[p99Idx]
+                val meanTwoPass = deltaEsTwoPass.average()
+                val p99TwoPass = deltaEsTwoPass[p99Idx]
+                val maxTwoPass = deltaEsTwoPass.last()
+                println(
+                    "METRIC progressive_postblend_lab[exp=$exp,curve=$curve]: " +
+                        "vsTwoPassRef(mean=%.4f p99=%.4f max=%.4f) vsFp64Oracle(mean=%.4f p99=%.4f)"
+                            .format(meanTwoPass, p99TwoPass, maxTwoPass, meanOracle, p99Oracle),
+                )
+                assertTrue(
+                    p99TwoPass < 0.5,
+                    "Progressive+postBlend vs frozen two-pass ref drifted for exp=$exp curve=$curve: P99 ΔE2000=$p99TwoPass >= 0.5",
+                )
+                assertTrue(
+                    p99Oracle < 0.60 && meanOracle < 0.25,
+                    "Progressive+postBlend vs FP64 oracle drifted for exp=$exp curve=$curve: mean=$meanOracle p99=$p99Oracle",
+                )
+            }
+        }
     }
 
     @Test

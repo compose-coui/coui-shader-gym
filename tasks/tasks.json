@@ -1,6 +1,6 @@
 {
   "benchmark": "coui-shader-gym",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "Apache-2.0",
   "verify_command": "./gradlew gymVerify",
   "tasks": [
@@ -50,7 +50,10 @@
         "fp16_ftz_defect_count == 0",
         "blend_cie_lab_p99_de2000 < 0.5",
         "cache_key_isolation == true",
-        "bounded_shader_variants == true"
+        "progressive_shader_keys <= 8",
+        "max_single_shader_source_bytes <= 28672",
+        "progressive_total_source_bytes <= 65536",
+        "aux_lut_texels <= 256"
       ]
     },
     {
@@ -70,10 +73,17 @@
         "fp16_ftz_defect_count == 0",
         "dual_backend_parity_max_delta_rgb <= 1/255",
         "blend_cie_lab_p99_de2000 < 0.5",
+        "progressive_postblend_vs_twopass_p99_de2000 < 0.5",
+        "progressive_postblend_vs_fp64_p99_de2000 < 0.6",
+        "progressive_shader_keys <= 8",
+        "max_single_shader_source_bytes <= 28672",
+        "progressive_total_source_bytes <= 65536",
+        "aux_lut_texels <= 256",
         "separable_grad_energy_ratio in [0.90, 1.10]",
         "progressive_antibanding_max_d2 <= 0.035",
         "cache_key_isolation == true",
-        "layer_backdrop_invariants == true"
+        "layer_backdrop_invariants == true",
+        "malioc_lightweight_kernels_stack_spilling == false"
       ]
     }
   ]

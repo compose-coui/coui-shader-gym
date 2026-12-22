@@ -3,6 +3,7 @@
 package io.github.suqi8.coui.kmp.blur
 
 import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_EXTENDED
+import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_EXTENDED_RAMP
 import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_STANDARD
 import io.github.suqi8.coui.kmp.blur.internal.BLUR_SHADER_BY_TAP
 import io.github.suqi8.coui.kmp.blur.internal.PROGRESSIVE_COMPOSITE_SHADER
@@ -15,13 +16,33 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * Deterministic SkSL-to-Vulkan-GLSL 450 lowering bridge for offline SPIR-V (`glslangValidator -V`)
- * and tiled-GPU static proxy (`malioc --vulkan --spirv --fragment`) analysis.
+ * Deterministic SkSL-to-Vulkan-GLSL 450 lowering bridge for offline SPIR-V (`glslangValidator -V`,
+ * `spirv-val`, `spirv-opt`, `spirv-dis`) and Arm tiled-GPU static proxy (`malioc --vulkan --spirv
+ * --fragment`) analysis.
  *
- * Emits both standard `mediump` Vulkan GLSL and explicit `float16_t` (`GL_EXT_shader_explicit_arithmetic_types_float16`)
- * variants under `build/lowered-glsl/`, and executes `glslangValidator` / `malioc` when present on PATH.
+ * Writes lowered shaders, optimized SPIR-V, optional raw `malioc` reports, and a Markdown summary
+ * table (`build/lowered-glsl/static-cost-report.md`) consumed by GitHub Actions `$GITHUB_STEP_SUMMARY`.
  */
 class SkslLoweringCheckTest {
+
+    private data class SpirvStats(
+        val spvBytes: Long,
+        val instCount: Int,
+        val texFetches: Int,
+        val sfuOps: Int,
+        val branches: Int,
+    )
+
+    private data class MaliocStats(
+        val core: String,
+        val workRegs: String,
+        val uniformRegs: String,
+        val stackSpilling: String,
+        val fp16Pct: String,
+        val shortestCycles: String,
+        val longestCycles: String,
+        val hasStackSpill: Boolean,
+    )
 
     private fun lowerSkslToVulkanGlsl(name: String, sksl: String, explicitFp16: Boolean = false): String {
         val childNames = Regex("""uniform\s+shader\s+(\w+)\s*;""")
@@ -29,10 +50,8 @@ class SkslLoweringCheckTest {
             .map { it.groupValues[1] }
             .toList()
 
-        // Strip `uniform shader <name>;` declarations
         var body = sksl.replace(Regex("""uniform\s+shader\s+\w+\s*;"""), "")
 
-        // Extract scalar/vector/array uniforms into a std140 UBO block
         val uniformDecls = mutableListOf<String>()
         val uniformRegex = Regex("""uniform\s+(float[234]?|vec[234]|half[234]?|int)\s+(\w+(?:\[\d+\])?)\s*;""")
         body = uniformRegex.replace(body) { m ->
@@ -41,15 +60,12 @@ class SkslLoweringCheckTest {
             ""
         }
 
-        // Replace `<child>.eval(<expr>)` with `texture(<child>, (<expr>) * uInvSize)`
         for (child in childNames) {
             body = replaceEvalCalls(body, child)
         }
 
-        // Map SkSL vector/half types to GLSL 450
         body = mapBodyTypes(body, explicitFp16)
 
-        // Rename SkSL entry `main(vec2 xy)` -> `_sksl_main(vec2 xy)` and wrap with GLSL `void main()`
         body = body.replace(
             Regex("""(vec4|f16vec4)\s+main\s*\(\s*vec2\s+(\w+)\s*\)"""),
             "$1 _sksl_main(vec2 $2)",
@@ -137,6 +153,43 @@ class SkslLoweringCheckTest {
         return null
     }
 
+    private fun runCmd(vararg args: String): Pair<Int, String> {
+        val p = ProcessBuilder(*args).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        return p.waitFor() to out
+    }
+
+    private fun parseSpirvDisassembly(spvFile: File, disText: String): SpirvStats {
+        var inst = 0
+        var tex = 0
+        var sfu = 0
+        var branches = 0
+        val sfuRegex = Regex("""OpExtInst\b.*\b(Pow|Exp|Exp2|Log|Log2|Sqrt|InverseSqrt)\b""")
+        for (rawLine in disText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith(";")) continue
+            if (line.contains(" = Op") || line.startsWith("Op")) inst++
+            if (line.contains("OpImageSample")) tex++
+            if (sfuRegex.containsMatchIn(line)) sfu++
+            if (line.contains("OpBranchConditional") || line.contains("OpSwitch")) branches++
+        }
+        return SpirvStats(spvFile.length(), inst, tex, sfu, branches)
+    }
+
+    private fun parseMaliocText(core: String, text: String): MaliocStats {
+        fun grab(label: String): String =
+            Regex("""(?im)^\s*$label:\s*(.+?)\s*$""").find(text)?.groupValues?.get(1)?.trim() ?: "n/a"
+
+        val workRegs = grab("Work registers")
+        val uniformRegs = grab("Uniform registers")
+        val spill = grab("Stack spilling")
+        val fp16 = grab("16-bit arithmetic")
+        val shortest = grab("Shortest path cycles")
+        val longest = grab("Longest path cycles")
+        val hasSpill = spill.lowercase().let { it.startsWith("true") || (it.contains("bytes") && !it.startsWith("false")) }
+        return MaliocStats(core, workRegs, uniformRegs, spill, fp16, shortest, longest, hasSpill)
+    }
+
     @Test
     fun lowerCoreShadersAndOptionallyRunStaticProxy() {
         val outDir = File("build/lowered-glsl").apply { mkdirs() }
@@ -148,13 +201,37 @@ class SkslLoweringCheckTest {
             "unpremul" to UNPREMUL_SHADER,
             "blend_standard" to BLEND_MODE_SHADER_STANDARD,
             "blend_extended" to BLEND_MODE_SHADER_EXTENDED,
+            "blend_extended_ramp" to BLEND_MODE_SHADER_EXTENDED_RAMP,
         )
+        val noSpillKernels = setOf("blur_t4", "progressive_composite", "progressive_level_mask", "unpremul")
 
         val glslang = findTool("glslangValidator", "glslangValidator.exe")
+        val spirvVal = findTool("spirv-val", "spirv-val.exe")
+        val spirvOpt = findTool("spirv-opt", "spirv-opt.exe")
+        val spirvDis = findTool("spirv-dis", "spirv-dis.exe")
         val malioc = findTool("malioc", "malioc.exe")
-        println("TOOL_STATUS glslangValidator=${glslang ?: "NOT_ON_PATH"} malioc=${malioc ?: "NOT_ON_PATH"}")
+        val maliCore = System.getenv("MALIOC_CORE")?.takeIf { it.isNotBlank() } ?: "Mali-G710"
+
+        println(
+            "TOOL_STATUS glslangValidator=${glslang ?: "NOT_ON_PATH"} " +
+                "spirvOpt=${spirvOpt ?: "NOT_ON_PATH"} " +
+                "malioc=${malioc ?: "NOT_ON_PATH"} core=$maliCore",
+        )
+
+        val report = StringBuilder()
+        report.appendLine("# Static Shader Lowering & Tiled-GPU Proxy Report (`coui-shader-gym` v0.2.0)")
+        report.appendLine()
+        report.appendLine("- `glslangValidator`: `${glslang ?: "not installed"}`")
+        report.appendLine("- `spirv-opt` / `spirv-dis`: `${spirvOpt ?: "not installed"}`")
+        report.appendLine("- `malioc`: `${malioc ?: "not installed"}` (target core: `$maliCore`)")
+        report.appendLine()
+        report.appendLine(
+            "| Kernel | SkSL Bytes | Opt SPIR-V Bytes | SPIR-V Insts | Tex Fetches | SFU Ops | Branches | Mali Work Regs | Uniform Regs | Stack Spill | 16-bit Arith | Shortest Path Cycles | Longest Path Cycles |",
+        )
+        report.appendLine("|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---|")
 
         for ((name, sksl) in kernels) {
+            val skslBytes = sksl.encodeToByteArray().size
             val glsl = lowerSkslToVulkanGlsl(name, sksl, explicitFp16 = false)
             val fragFile = File(outDir, "$name.frag")
             fragFile.writeText(glsl)
@@ -165,24 +242,77 @@ class SkslLoweringCheckTest {
             assertFalse(glsl.contains(".eval("), "$name retained SkSL .eval()")
 
             val spvFile = File(outDir, "$name.spv")
+            val optSpvFile = File(outDir, "$name.opt.spv")
+            var spirvStats: SpirvStats? = null
+            var maliStats: MaliocStats? = null
+
             if (glslang != null) {
-                val p = ProcessBuilder(glslang, "-V", fragFile.absolutePath, "-o", spvFile.absolutePath)
-                    .redirectErrorStream(true)
-                    .start()
-                val log = p.inputStream.bufferedReader().readText()
-                val rc = p.waitFor()
+                val (rc, log) = runCmd(glslang, "-V", fragFile.absolutePath, "-o", spvFile.absolutePath)
                 println("GLSLANG $name rc=$rc ${log.trim()}")
                 assertTrue(rc == 0, "glslangValidator failed for $name:\n$log")
+
+                if (spirvVal != null) {
+                    val (vrc, vlog) = runCmd(spirvVal, spvFile.absolutePath)
+                    assertTrue(vrc == 0, "spirv-val failed for $name:\n$vlog")
+                }
+
+                val activeSpv = if (spirvOpt != null) {
+                    val (orc, olog) = runCmd(spirvOpt, "-O", spvFile.absolutePath, "-o", optSpvFile.absolutePath)
+                    assertTrue(orc == 0, "spirv-opt failed for $name:\n$olog")
+                    optSpvFile
+                } else {
+                    spvFile
+                }
+
+                if (spirvDis != null) {
+                    val (drc, disText) = runCmd(spirvDis, activeSpv.absolutePath)
+                    assertTrue(drc == 0, "spirv-dis failed for $name")
+                    spirvStats = parseSpirvDisassembly(activeSpv, disText)
+                    println(
+                        "METRIC spirv_static[$name]: spvBytes=${spirvStats.spvBytes} insts=${spirvStats.instCount} " +
+                            "tex=${spirvStats.texFetches} sfu=${spirvStats.sfuOps} branches=${spirvStats.branches}",
+                    )
+                }
+
                 if (malioc != null) {
-                    val mp = ProcessBuilder(malioc, "--vulkan", "--spirv", "--fragment", spvFile.absolutePath)
-                        .redirectErrorStream(true)
-                        .start()
-                    val mlog = mp.inputStream.bufferedReader().readText()
-                    val mrc = mp.waitFor()
-                    println("MALIOC $name rc=$mrc\n${mlog.lines().take(25).joinToString("\n")}")
+                    var (mrc, mlog) = runCmd(malioc, "--vulkan", "--spirv", "--fragment", "-c", maliCore, activeSpv.absolutePath)
+                    var usedCore = maliCore
+                    if (mrc != 0) {
+                        val fallback = runCmd(malioc, "--vulkan", "--spirv", "--fragment", activeSpv.absolutePath)
+                        mrc = fallback.first
+                        mlog = fallback.second
+                        usedCore = "default"
+                    }
+                    File(outDir, "$name.malioc.txt").writeText(mlog)
+                    val (jrc, jlog) = runCmd(malioc, "--vulkan", "--spirv", "--fragment", "-c", maliCore, "--format", "json", activeSpv.absolutePath)
+                    if (jrc == 0) File(outDir, "$name.malioc.json").writeText(jlog)
+
+                    assertTrue(mrc == 0, "malioc failed for $name (core=$usedCore):\n$mlog")
+                    maliStats = parseMaliocText(usedCore, mlog)
+                    println(
+                        "METRIC malioc[$name,$usedCore]: workRegs=${maliStats.workRegs} uniformRegs=${maliStats.uniformRegs} " +
+                            "spill=${maliStats.stackSpilling} fp16=${maliStats.fp16Pct} " +
+                            "shortest=[${maliStats.shortestCycles}] longest=[${maliStats.longestCycles}]",
+                    )
+                    if (name in noSpillKernels) {
+                        assertFalse(
+                            maliStats.hasStackSpill,
+                            "Lightweight kernel $name spilled stack registers on $usedCore (${maliStats.stackSpilling})",
+                        )
+                    }
                 }
             }
+
+            report.appendLine(
+                "| `$name` | $skslBytes | ${spirvStats?.spvBytes ?: "—"} | ${spirvStats?.instCount ?: "—"} | " +
+                    "${spirvStats?.texFetches ?: "—"} | ${spirvStats?.sfuOps ?: "—"} | ${spirvStats?.branches ?: "—"} | " +
+                    "${maliStats?.workRegs ?: "—"} | ${maliStats?.uniformRegs ?: "—"} | ${maliStats?.stackSpilling ?: "—"} | " +
+                    "${maliStats?.fp16Pct ?: "—"} | ${maliStats?.shortestCycles ?: "—"} | ${maliStats?.longestCycles ?: "—"} |",
+            )
         }
-        println("METRIC sksl_lowering: loweredKernels=${kernels.size} outDir=${outDir.absolutePath}")
+
+        val reportFile = File(outDir, "static-cost-report.md")
+        reportFile.writeText(report.toString())
+        println("METRIC sksl_lowering: loweredKernels=${kernels.size} report=${reportFile.absolutePath}")
     }
 }

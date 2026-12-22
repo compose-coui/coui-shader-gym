@@ -1,4 +1,4 @@
-# Frozen Starter Benchmark Tasks (`v0.1.0`)
+# Frozen Starter Benchmark Tasks (`v0.2.0`)
 
 Each task specifies an **editable surface**, **fail-closed hard gates**, and a **Pareto optimization objective**. Every candidate patch must pass `./gradlew gymVerify` with zero regressions.
 
@@ -44,6 +44,9 @@ Each task specifies an **editable surface**, **fail-closed hard gates**, and a *
 - **Hard gates**:
   - Full `gymVerify -PstrictTaskT1=true` green.
   - Skiko vs. Android DAG parity (`max ΔRGB <= 1/255` standard, `ΔE2000 P99 < 0.5` Lab).
+  - **v0.2.0 Fused-vs-reference CIE Lab gate (`progressiveStackPostBlendCieLabFidelityGate`)**: production `createProgressiveStackEffect(..., postBlend)` across `exp ∈ {0, 1}` and `curve ∈ {0.8, 1.0, 1.8}` must hold `ΔE2000 P99 < 0.50` vs. the frozen canonical two-pass Skia reference and `P99 < 0.60` (`mean < 0.25`) vs. the independent FP64 D65 oracle (blocking 8-bit N32 quantization hacks).
+  - **v0.2.0 Shader variant & LUT budget (`ShaderVariantBudgetTest`)**: `<= 8` distinct `RuntimeShaderCache` keys across the full `exp ∈ {0..4}` × `curve` × standard/Lab `postBlend` sweep, `<= 28,672 B` single-kernel SkSL source, `<= 65,536 B` total compiled SkSL source across the workload, and `<= 256` texels for any auxiliary CPU LUT texture.
+  - **v0.2.0 Static SPIR-V & `malioc` proxy (`SkslLoweringCheckTest`)**: all 8 lowered Vulkan GLSL 450 kernels pass `glslangValidator -V` + `spirv-val` + `spirv-opt -O`, compile cleanly on `malioc` (`Mali-G710`), and incur zero stack spilling on lightweight kernels (`blur_t4`, `progressive_composite`, `progressive_level_mask`, `unpremul`).
   - Noise-disabled anti-banding (`max |d²I/dy²| <= 0.035`) and separable blur-energy conservation (`[0.90, 1.10]`).
   - Zero mutable `RuntimeShader` cache-key aliasing across H/V and cross-fade downscales.
 - **Objective**: Minimize offscreen tile pass count, total gradient `pow()`/SFU evaluations, static register pressure, and end-to-end Adreno 740 GPU frame time (outer loop).
