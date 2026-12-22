@@ -14,5 +14,7 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run headless Skia, numerical, and SkSL lowering suite
-        run: ./gradlew gymVerify --no-daemon --console=plain --info
+      - name: Install glslangValidator for SPIR-V static validation
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools
+      - name: Run headless Skia, numerical, and SkSL-to-SPIR-V lowering suite
+        run: ./gradlew gymVerify --no-daemon --console=plain

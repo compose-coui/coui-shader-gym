@@ -25,7 +25,17 @@ tasks.register("gymVerify") {
         ":coui-blur:desktopTest",
         ":coui-squircle:desktopTest",
     )
-    if (file("local.properties").exists() || System.getenv("ANDROID_HOME") != null || System.getenv("ANDROID_SDK_ROOT") != null) {
+    val localProps = file("local.properties")
+    val propSdkDir = if (localProps.exists()) {
+        localProps.readLines().firstOrNull { it.startsWith("sdk.dir=") }
+            ?.substringAfter("sdk.dir=")
+            ?.replace("\\:", ":")
+            ?.replace("\\\\", "\\")
+    } else {
+        null
+    }
+    val sdkRoot = propSdkDir ?: System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+    if (sdkRoot != null && file("$sdkRoot/platforms/android-37").exists()) {
         dependsOn(":coui-blur:compileAndroidMain")
     }
 }
