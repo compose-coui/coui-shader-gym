@@ -336,10 +336,10 @@ cd coui-shader-gym
               <td><span class="tag pass">PASS</span></td>
             </tr>
             <tr>
-              <td>SkSL &rarr; Vulkan GLSL 450 &rarr; SPIR-V (<code>glslangValidator</code>)</td>
-              <td class="mono">7 / 7 kernels (rc=0)</td>
-              <td class="mono">7 / 7 kernels (rc=0)</td>
-              <td><span class="tag pass">PASS</span></td>
+              <td>SkSL &rarr; Vulkan GLSL 450 &rarr; SPIR-V + <code>malioc</code> (<code>Mali-G710</code>)</td>
+              <td class="mono">8 / 8 kernels · <code>blend_extended_ramp</code>: 76.6 KB, 122/128 uniform regs (95%), 27.03 A cycles</td>
+              <td class="mono">unmeasured in v0.1.0 (gated in v0.2.0 CI)</td>
+              <td><span class="tag pass">CI LIVE</span></td>
             </tr>
             <tr>
               <td><strong>T4 Skiko fused vs. two-pass ref Lab (<code>&Delta;E2000 P99</code>)</strong></td>

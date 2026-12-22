@@ -41,10 +41,23 @@ What `gymVerify` runs:
 
 ---
 
-## Benchmark Tasks & Baselines
+## Benchmark Tasks, Baselines & Static Mali-G710 Profile
 
-- Frozen starter tasks (`T1`–`T4`): see [`tasks/TASKS.md`](./tasks/TASKS.md) and [`tasks/tasks.json`](./tasks/tasks.json)
+- Frozen starter tasks (`T1`–`T4`, `v0.2.0`): see [`tasks/TASKS.md`](./tasks/TASKS.md) and [`tasks/tasks.json`](./tasks/tasks.json)
 - Locked `gpt-6.3-astra` baseline evaluation: see [`baselines/gpt-6.3-astra-baseline.md`](./baselines/gpt-6.3-astra-baseline.md)
+
+Baseline static SPIR-V (`glslangValidator` + `spirv-opt -O`) & Arm `malioc v2026.5.0` (`Mali-G710 r0p0`, Valhall, Driver `r56p1-00rel0`) profile measured directly in `ubuntu-latest` CI:
+
+| Kernel | Opt SPIR-V | Insts | Tex | SFU | Branches | Work Regs | Uniform Regs | Stack Use | Total Cycles (`A / LS / V / T / Bound`) |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| `blur_t4` | 2,172 B | 125 | 2 | 0 | 3 | 32 (100%) | 22 (17%) | `false` | `1.76 / 1.00 / 0.00 / 1.00 (A)` |
+| `progressive_blur_t12` | 4,564 B | 247 | 4 | 3 | 6 | 32 (100%) | 54 (42%) | `false` | `5.68 / 1.00 / 0.00 / 1.75 (A)` |
+| `progressive_composite` | 3,056 B | 174 | 6 | 1 | 4 | 18 (56%) | 24 (18%) | `false` | `0.89 / 1.00 / 0.00 / 0.75 (LS)` |
+| `progressive_level_mask` | 2,164 B | 119 | 1 | 1 | 1 | 12 (37%) | 18 (14%) | `false` | `0.61 / 1.00 / 0.00 / 0.12 (LS)` |
+| `unpremul` | 1,276 B | 78 | 1 | 0 | 2 | 8 (25%) | 8 (6%) | `false` | `0.30 / 1.00 / 0.00 / 0.12 (LS)` |
+| `blend_standard` | 24,952 B | 1,407 | 1 | 3 | 63 | 32 (100%) | 18 (14%) | `false` | `12.81 / 3.00 / 0.00 / 0.12 (A)` |
+| `blend_extended` | 75,952 B | 4,295 | 1 | 60 | 216 | 32 (100%) | 114 (89%) | `false` | `25.72 / 3.00 / 0.00 / 0.12 (A)` |
+| `blend_extended_ramp` | 76,564 B | 4,323 | 1 | 61 | 216 | 32 (100%) | **122 (95%)** | `false` | **`27.03 / 3.00 / 0.00 / 0.12 (A)`** |
 
 ## Architecture Split: Inner Loop vs. Outer Loop
 

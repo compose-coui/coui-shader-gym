@@ -37,8 +37,9 @@ class SkslLoweringCheckTest {
         val core: String,
         val workRegs: String,
         val uniformRegs: String,
-        val stackSpilling: String,
+        val stackUse: String,
         val fp16Pct: String,
+        val totalCycles: String,
         val shortestCycles: String,
         val longestCycles: String,
         val hasStackSpill: Boolean,
@@ -177,17 +178,20 @@ class SkslLoweringCheckTest {
     }
 
     private fun parseMaliocText(core: String, text: String): MaliocStats {
-        fun grab(label: String): String =
-            Regex("""(?im)^\s*$label:\s*(.+?)\s*$""").find(text)?.groupValues?.get(1)?.trim() ?: "n/a"
+        fun grab(pattern: String): String =
+            Regex("""(?im)^\s*(?:$pattern):\s*(.+?)\s*$""").find(text)?.groupValues?.get(1)?.trim() ?: "n/a"
+
+        fun compactCycles(raw: String): String = raw.replace(Regex("""\s+"""), " ")
 
         val workRegs = grab("Work registers")
         val uniformRegs = grab("Uniform registers")
-        val spill = grab("Stack spilling")
+        val stackUse = grab("Stack use|Stack spilling")
         val fp16 = grab("16-bit arithmetic")
-        val shortest = grab("Shortest path cycles")
-        val longest = grab("Longest path cycles")
-        val hasSpill = spill.lowercase().let { it.startsWith("true") || (it.contains("bytes") && !it.startsWith("false")) }
-        return MaliocStats(core, workRegs, uniformRegs, spill, fp16, shortest, longest, hasSpill)
+        val total = compactCycles(grab("Total instruction cycles"))
+        val shortest = compactCycles(grab("Shortest path cycles"))
+        val longest = compactCycles(grab("Longest path cycles"))
+        val hasSpill = stackUse.lowercase().let { it.startsWith("true") || (it.contains("bytes") && !it.startsWith("false")) }
+        return MaliocStats(core, workRegs, uniformRegs, stackUse, fp16, total, shortest, longest, hasSpill)
     }
 
     @Test
@@ -226,9 +230,9 @@ class SkslLoweringCheckTest {
         report.appendLine("- `malioc`: `${malioc ?: "not installed"}` (target core: `$maliCore`)")
         report.appendLine()
         report.appendLine(
-            "| Kernel | SkSL Bytes | Opt SPIR-V Bytes | SPIR-V Insts | Tex Fetches | SFU Ops | Branches | Mali Work Regs | Uniform Regs | Stack Spill | 16-bit Arith | Shortest Path Cycles | Longest Path Cycles |",
+            "| Kernel | SkSL Bytes | Opt SPIR-V Bytes | SPIR-V Insts | Tex | SFU | Branches | Mali Work Regs | Uniform Regs | Stack Use | Total Cycles (A LS V T Bound) | Shortest Cycles |",
         )
-        report.appendLine("|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---|")
+        report.appendLine("|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|")
 
         for ((name, sksl) in kernels) {
             val skslBytes = sksl.encodeToByteArray().size
@@ -289,15 +293,15 @@ class SkslLoweringCheckTest {
 
                     assertTrue(mrc == 0, "malioc failed for $name (core=$usedCore):\n$mlog")
                     maliStats = parseMaliocText(usedCore, mlog)
+                    assertTrue(maliStats.stackUse != "n/a", "Failed to parse Stack use from malioc output for $name")
                     println(
                         "METRIC malioc[$name,$usedCore]: workRegs=${maliStats.workRegs} uniformRegs=${maliStats.uniformRegs} " +
-                            "spill=${maliStats.stackSpilling} fp16=${maliStats.fp16Pct} " +
-                            "shortest=[${maliStats.shortestCycles}] longest=[${maliStats.longestCycles}]",
+                            "stackUse=${maliStats.stackUse} total=[${maliStats.totalCycles}] shortest=[${maliStats.shortestCycles}]",
                     )
                     if (name in noSpillKernels) {
                         assertFalse(
                             maliStats.hasStackSpill,
-                            "Lightweight kernel $name spilled stack registers on $usedCore (${maliStats.stackSpilling})",
+                            "Lightweight kernel $name spilled stack registers on $usedCore (${maliStats.stackUse})",
                         )
                     }
                 }
@@ -306,8 +310,8 @@ class SkslLoweringCheckTest {
             report.appendLine(
                 "| `$name` | $skslBytes | ${spirvStats?.spvBytes ?: "—"} | ${spirvStats?.instCount ?: "—"} | " +
                     "${spirvStats?.texFetches ?: "—"} | ${spirvStats?.sfuOps ?: "—"} | ${spirvStats?.branches ?: "—"} | " +
-                    "${maliStats?.workRegs ?: "—"} | ${maliStats?.uniformRegs ?: "—"} | ${maliStats?.stackSpilling ?: "—"} | " +
-                    "${maliStats?.fp16Pct ?: "—"} | ${maliStats?.shortestCycles ?: "—"} | ${maliStats?.longestCycles ?: "—"} |",
+                    "${maliStats?.workRegs ?: "—"} | ${maliStats?.uniformRegs ?: "—"} | ${maliStats?.stackUse ?: "—"} | " +
+                    "${maliStats?.totalCycles ?: "—"} | ${maliStats?.shortestCycles ?: "—"} |",
             )
         }
 
