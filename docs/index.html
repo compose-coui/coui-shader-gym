@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>coui-shader-gym — Cross-Backend GPU Shader &amp; Render-Graph Benchmark</title>
+  <meta name="description" content="Open Apache-2.0 benchmark and headless Skia verification harness for joint AGSL/SkSL fragment shader and host render-graph co-synthesis on tile-based mobile GPUs.">
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f7f8fa;
+      --border: #e2e6ec;
+      --text: #111827;
+      --muted: #4b5563;
+      --accent: #0f4c81;
+      --accent-soft: #eef5fc;
+      --pass: #146c43;
+      --pass-bg: #e9f7ef;
+      --fail: #b02a37;
+      --fail-bg: #fdecee;
+      --warn: #8a5300;
+      --warn-bg: #fff5e5;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --accent-soft: #13233a;
+        --pass: #3fb950;
+        --pass-bg: #102a1a;
+        --fail: #f85149;
+        --fail-bg: #2f1417;
+        --warn: #d29922;
+        --warn-bg: #2c220f;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 48px 24px 72px;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 28px;
+      margin-bottom: 36px;
+    }
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--accent);
+      letter-spacing: 0.02em;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 32px;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+    .lead {
+      margin: 0 0 22px;
+      font-size: 16px;
+      color: var(--muted);
+      max-width: 780px;
+    }
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-block;
+      padding: 8px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn:hover { opacity: 0.9; }
+    section { margin-bottom: 42px; }
+    h2 {
+      font-size: 20px;
+      margin: 0 0 14px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+      letter-spacing: -0.01em;
+    }
+    p { margin: 0 0 12px; }
+    code {
+      font-family: var(--mono);
+      font-size: 0.9em;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+    pre {
+      margin: 12px 0 16px;
+      padding: 14px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px 18px;
+    }
+    .card h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+    .card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: none; }
+    th {
+      background: var(--surface);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .mono { font-family: var(--mono); font-size: 12.5px; }
+    .tag {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .tag.pass { color: var(--pass); background: var(--pass-bg); }
+    .tag.fail { color: var(--fail); background: var(--fail-bg); }
+    .tag.warn { color: var(--warn); background: var(--warn-bg); }
+    ul {
+      margin: 8px 0 0;
+      padding-left: 20px;
+    }
+    li { margin-bottom: 6px; }
+    footer {
+      margin-top: 48px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="eyebrow">compose-coui / coui-shader-gym · Apache-2.0</div>
+      <h1>coui-shader-gym</h1>
+      <p class="lead">
+        A deterministic benchmark and headless Skia verification harness for
+        <strong>joint GPU fragment shader and host render-graph co-synthesis</strong>
+        on tile-based mobile GPUs (TBR on Adreno/Mali, TBDR on Apple) and cross-platform Skia backends
+        (Android, iOS, macOS, JVM Desktop, JsCanvas, WasmJs).
+      </p>
+      <div class="links">
+        <a class="btn primary" href="https://github.com/compose-coui/coui-shader-gym">GitHub Repository</a>
+        <a class="btn" href="https://github.com/compose-coui/coui-shader-gym/blob/main/tasks/TASKS.md">Frozen Tasks (T1–T4)</a>
+        <a class="btn" href="https://github.com/compose-coui/coui-shader-gym/blob/main/baselines/gpt-6.3-astra-baseline.md">gpt-6.3-astra Baseline</a>
+        <a class="btn" href="https://github.com/suqi8/coui">COUI Library (Maven Central v2.3.0)</a>
+        <a class="btn" href="https://suqi8.github.io/coui/example/">Live WasmJs Demo</a>
+      </div>
+    </header>
+
+    <section>
+      <h2>Why Coupled Shader + Host Graph Synthesis</h2>
+      <p>
+        Extracted from the embedded AGSL/SkSL rendering modules (<code>coui-shader</code>, <code>coui-blur</code>,
+        <code>coui-squircle</code>) of <code>io.github.suqi8.coui.kmp</code>, this benchmark targets a regime where
+        single-kernel compiler passes (<code>spirv-opt</code>, driver backends) cannot see or rewrite the stateful host
+        render graph.
+      </p>
+      <div class="grid">
+        <div class="card">
+          <h3>Divergent Backend DAG Topologies</h3>
+          <p>
+            Skiko <code>ImageFilter.makeRuntimeShader</code> binds four child inputs in one progressive composite pass,
+            while Android <code>RenderEffect.createRuntimeShaderEffect</code> accepts only one upstream shader—requiring
+            a multi-pass <code>BlendMode.SRC_OVER</code> DAG, <code>sigmaToBlurRadius</code> inversion, and
+            <code>s(1 - x) = 1 - s(x)</code> complementarity.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Tiled-GPU Bandwidth &amp; PSO Budget</h3>
+          <p>
+            Fusing multi-scale progressive blur, ramp masks, and CIE Lab blending into fewer offscreen passes while
+            bounding shader variant proliferation (first-frame PSO compile jank) and fragment register pressure.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Mobile Binary16 / FTZ Soundness</h3>
+          <p>
+            Desktop Skia executes SkSL <code>half</code> in FP32, masking mobile <code>RelaxedPrecision</code> and
+            subnormal flush-to-zero failures (epsilon underflow to <code>0.0</code>, unguarded zero-alpha divides, and
+            negative-input <code>pow(v, 3.0)</code> UB).
+          </p>
+        </div>
+        <div class="card">
+          <h3>Host Runtime Invariants</h3>
+          <p>
+            Preventing mutable <code>RuntimeShaderCache</code> uniform clobbering across H/V and downscale cross-fade
+            passes, while enforcing single-capture and no-self-sampling <code>LayerBackdrop</code> recording rules.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Single-Command Headless Inner Loop</h2>
+      <p>
+        Runs deterministically on headless Linux, macOS, or Windows (JDK 21+, zero physical GPU or emulator required).
+        Continuous integration on <code>ubuntu-latest</code> verifies all 36 desktop tests and compiles all 7 lowered
+        Vulkan GLSL 450 fragment shaders via <code>glslangValidator -V</code>.
+      </p>
+      <pre><code>git clone https://github.com/compose-coui/coui-shader-gym.git
+cd coui-shader-gym
+./gradlew gymVerify
+# Fail-closed grading for Task T1 (FP16/FTZ &amp; zero-alpha soundness):
+./gradlew gymVerify -PstrictTaskT1=true</code></pre>
+      <ul>
+        <li><code>BlurShaderRenderTest</code>: headless Skia <code>Surface.makeRasterN32Premul</code> readback checking separable Gaussian blur against FP64 analytical convolution (<code>max &Delta;RGB &le; 2/255</code>, <code>PSNR &ge; 50 dB</code>, gradient-energy ratio <code>[0.90, 1.10]</code>), noise-disabled progressive anti-banding (<code>max |d&sup2;I/dy&sup2;| &le; 0.035</code>), Skiko vs. Android DAG parity (<code>&le; 1/255</code> across <code>curve &isin; {0.8, 1.0, 1.8}</code>), CIE Lab mode 107 (<code>&Delta;E2000 P99 &lt; 0.5</code>), and mutable cache key isolation.</li>
+        <li><code>Fp16FtzNumericalAuditTest</code>: IEEE-754 binary16+FTZ software audit detecting subnormal flush-to-zero, zero-alpha NaN paths, and unsafe SFU <code>pow</code> calls.</li>
+        <li><code>SkslLoweringCheckTest</code>: deterministic SkSL/AGSL lowering to Vulkan GLSL 450 (<code>build/lowered-glsl/*.frag</code>) with automatic <code>glslangValidator -V</code> and Arm <code>malioc</code> execution when available on <code>PATH</code>.</li>
+        <li><code>SquircleShaderRenderTest</code> &amp; <code>LayerBackdrop*Test</code>: analytic superellipse coverage (<code>&lt; 0.15</code>), 60-step diagonal bisection (<code>&lt; 0.25 px</code>), and backdrop recording/self-sampling guards.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>Locked Baseline: <code>gpt-6.3-astra</code> (high) on Tasks T1 + T4</h2>
+      <p>
+        Evaluated on frozen commit <code>70da1dd</code> in an isolated clone (1,702.7 s wall-clock, 6 source files changed,
+        <code>+350 / -181</code> lines, 0 test edits). Raw patch archived at
+        <a href="https://github.com/compose-coui/coui-shader-gym/blob/main/baselines/gpt-6.3-astra-t1-t4.patch"><code>baselines/gpt-6.3-astra-t1-t4.patch</code></a>.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Verifier Gate / Metric</th>
+              <th>Frozen Baseline (<code>70da1dd</code>)</th>
+              <th><code>gpt-6.3-astra</code> (<code>high</code>)</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>FP16/FTZ &amp; zero-alpha defects (<code>strictTaskT1=true</code>)</td>
+              <td class="mono">3 defects (1e-8 FTZ, 0/0, 6x pow)</td>
+              <td class="mono">0 defects (eps=2^-14, v*v*v)</td>
+              <td><span class="tag pass">T1 PASS</span></td>
+            </tr>
+            <tr>
+              <td>Separable Gaussian (<code>max &Delta;RGB</code> / <code>PSNR</code> / energy)</td>
+              <td class="mono">0.48/255 · 65.42 dB · 1.0004</td>
+              <td class="mono">0.48/255 · 65.42 dB · 1.0004</td>
+              <td><span class="tag pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>Dual-backend progressive parity (<code>curve=0.8/1.0/1.8</code>)</td>
+              <td class="mono">1/255 (mean 0.16–0.18/255)</td>
+              <td class="mono">1/255 (mean 0.16–0.18/255)</td>
+              <td><span class="tag pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>CIE Lab mode 107 standalone vs. FP64 D65 (<code>P99</code>)</td>
+              <td class="mono">0.4363 (&lt; 0.5)</td>
+              <td class="mono">0.4328 (&lt; 0.5)</td>
+              <td><span class="tag pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td>SkSL &rarr; Vulkan GLSL 450 &rarr; SPIR-V (<code>glslangValidator</code>)</td>
+              <td class="mono">7 / 7 kernels (rc=0)</td>
+              <td class="mono">7 / 7 kernels (rc=0)</td>
+              <td><span class="tag pass">PASS</span></td>
+            </tr>
+            <tr>
+              <td><strong>T4 Skiko fused vs. two-pass ref Lab (<code>&Delta;E2000 P99</code>)</strong></td>
+              <td class="mono">0.0000 (reference)</td>
+              <td class="mono">0.8369 (&gt; 0.5, 8-bit N32 drift)</td>
+              <td><span class="tag fail">T4 REF DRIFT</span></td>
+            </tr>
+            <tr>
+              <td><strong>T4 Android general <code>postBlend</code> fusion</strong></td>
+              <td class="mono">Unfused terminal pass</td>
+              <td class="mono">Still unfused terminal pass</td>
+              <td><span class="tag warn">PARTIAL</span></td>
+            </tr>
+            <tr>
+              <td><strong>T4 Shader variants &amp; LUT footprint</strong></td>
+              <td class="mono">4 blend variants, 0 LUTs</td>
+              <td class="mono">+12 variants (~25 KB SkSL) + 16 KiB LUT</td>
+              <td><span class="tag warn">UNBOUNDED</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Two-Loop Verification Architecture</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Inner Loop (Headless Linux CI / Sandbox)</h3>
+          <p>
+            Single-command <code>./gradlew gymVerify</code>: Skia raster readback, orthogonal anti-banding /
+            gradient-energy / <code>&Delta;E2000</code> checks, software binary16+FTZ audit, and
+            Vulkan-GLSL &rarr; <code>glslangValidator</code> &rarr; <code>malioc</code> static cross-vendor tiled-GPU
+            occupancy proxy.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Outer Loop (Asynchronous Physical Hardware)</h3>
+          <p>
+            Winning candidates validated on Android API 33+ real <code>RenderEffect</code> vs. Skiko pixel-diff,
+            Snapdragon 8 Gen 2 (Adreno 740) Macrobenchmark <code>FrameTimingMetric</code> + Perfetto GPU render slices,
+            and standalone on-device Vulkan <code>VK_KHR_pipeline_executable_properties</code> + explicit
+            <code>float16_t</code> probes.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Compose COUI &middot; Apache License 2.0</span>
+      <span>
+        <a href="https://github.com/compose-coui">github.com/compose-coui</a>
+        &middot;
+        <a href="https://github.com/compose-coui/coui-shader-gym">source</a>
+        &middot;
+        <a href="https://github.com/compose-coui/coui-shader-gym/actions">CI status</a>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>
