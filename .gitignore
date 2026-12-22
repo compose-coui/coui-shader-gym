@@ -1,0 +1,12 @@
+.gradle/
+.idea/
+.kotlin/
+build/
+**/build/
+local.properties
+*.iml
+*.log
+*.hprof
+hs_err_pid*
+.DS_Store
+kotlin-js-store/

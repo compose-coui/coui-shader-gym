@@ -1,0 +1,80 @@
+{
+  "benchmark": "coui-shader-gym",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "verify_command": "./gradlew gymVerify",
+  "tasks": [
+    {
+      "id": "T1",
+      "level": "L1",
+      "title": "FP16 / FTZ & Zero-Alpha Numerical Hardening",
+      "editable_files": [
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt"
+      ],
+      "grade_command": "./gradlew gymVerify -PstrictTaskT1=true",
+      "hard_gates": [
+        "fp16_ftz_defect_count == 0",
+        "blend_standard_max_delta_rgb <= 1/255",
+        "blend_cie_lab_p99_de2000 < 0.5",
+        "sksl_lowering_pass == true"
+      ]
+    },
+    {
+      "id": "T2",
+      "level": "L2",
+      "title": "Dual-Backend Progressive Stack Pass Minimization",
+      "editable_files": [
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt",
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/BlurEffect.kt",
+        "coui-blur/src/androidMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.android.kt",
+        "coui-blur/src/skikoMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.skiko.kt"
+      ],
+      "grade_command": "./gradlew gymVerify",
+      "hard_gates": [
+        "dual_backend_parity_max_delta_rgb <= 1/255",
+        "progressive_antibanding_max_d2 <= 0.035",
+        "android_and_skiko_compile == true"
+      ]
+    },
+    {
+      "id": "T3",
+      "level": "L3",
+      "title": "Multi-Layer Blend Specialization vs. PSO Variant Pareto",
+      "editable_files": [
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt",
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/BackdropEffects.kt",
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/BackdropEffectScope.kt"
+      ],
+      "grade_command": "./gradlew gymVerify -PstrictTaskT1=true",
+      "hard_gates": [
+        "fp16_ftz_defect_count == 0",
+        "blend_cie_lab_p99_de2000 < 0.5",
+        "cache_key_isolation == true",
+        "bounded_shader_variants == true"
+      ]
+    },
+    {
+      "id": "T4",
+      "level": "L4",
+      "title": "Joint Progressive Blur + Ramp Mask + CIE Lab Pass Fusion across Android DAG & Skiko",
+      "editable_files": [
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt",
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/BlurEffect.kt",
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/BackdropEffects.kt",
+        "coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/DrawBackdropModifier.kt",
+        "coui-blur/src/androidMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.android.kt",
+        "coui-blur/src/skikoMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.skiko.kt"
+      ],
+      "grade_command": "./gradlew gymVerify -PstrictTaskT1=true",
+      "hard_gates": [
+        "fp16_ftz_defect_count == 0",
+        "dual_backend_parity_max_delta_rgb <= 1/255",
+        "blend_cie_lab_p99_de2000 < 0.5",
+        "separable_grad_energy_ratio in [0.90, 1.10]",
+        "progressive_antibanding_max_d2 <= 0.035",
+        "cache_key_isolation == true",
+        "layer_backdrop_invariants == true"
+      ]
+    }
+  ]
+}
