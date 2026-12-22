@@ -1,0 +1,893 @@
+diff --git a/coui-blur/src/androidMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.android.kt b/coui-blur/src/androidMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.android.kt
+index f206034..a801723 100644
+--- a/coui-blur/src/androidMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.android.kt
++++ b/coui-blur/src/androidMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.android.kt
+@@ -2,13 +2,20 @@
+ // SPDX-License-Identifier: Apache-2.0
+ package io.github.suqi8.coui.kmp.blur.internal
+ 
++import android.graphics.Bitmap
++import android.graphics.BitmapShader
+ import android.graphics.BlendMode
++import android.graphics.Color
+ import android.graphics.Shader
+ import androidx.compose.ui.graphics.RenderEffect
+ import androidx.compose.ui.graphics.asComposeRenderEffect
+ import io.github.suqi8.coui.kmp.blur.BackdropEffectScopeImpl
++import io.github.suqi8.coui.kmp.blur.BlurColors
++import io.github.suqi8.coui.kmp.blur.obtainBlendShader
+ import io.github.suqi8.coui.kmp.shader.RuntimeShader
+ import io.github.suqi8.coui.kmp.shader.asAndroidRuntimeShader
++import kotlin.math.pow
++import kotlin.math.roundToInt
+ 
+ internal actual fun RenderEffect?.chain(other: RenderEffect): RenderEffect = if (this != null) {
+     android.graphics.RenderEffect.createChainEffect(
+@@ -30,12 +37,37 @@ internal actual fun runtimeShaderEffect(
+ /** Inverts createBlurEffect's radius→sigma mapping (σ = r·0.57735 + 0.5) to match Skiko's makeBlur sigmas. */
+ private fun sigmaToBlurRadius(sigma: Float): Float = ((sigma - 0.5f) / 0.57735f).coerceAtLeast(0f)
+ 
++private val terminalShaders = ProgressiveBlendShaders(composite = false)
++private val tableShaders = ProgressiveBlendShaders(composite = false, gradient = TABLE_GRADIENT)
++
++// One 16 KiB data texture per active nonlinear curve, shared by all bands and
++// the post shader. Store consecutive endpoints as a 15-bit start and 8-bit
++// difference (slope <= 20, hence delta <= ceil(32767 * 20 / 4096) = 160).
++private fun curveTable(curve: Float): BitmapShader {
++    var power = curve.toDouble()
++    // At most five square roots in TABLE_GRADIENT for curve in [0.05, 20].
++    repeat(5) { if (power < 1.0) power *= 2.0 }
++    var left = 0
++    val intervals = IntArray(RAMP_INTERVALS) { i ->
++        val right = (((i + 1).toDouble() / RAMP_INTERVALS).pow(power) * 32767).roundToInt()
++        val texel = Color.rgb(left shr 8, left and 255, right - left)
++        left = right
++        texel
++    }
++    val data = Bitmap.createBitmap(intervals, RAMP_INTERVALS, 1, Bitmap.Config.ARGB_8888)
++    return BitmapShader(data, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
++        setFilterMode(BitmapShader.FILTER_MODE_NEAREST)
++    }
++}
++
+ /**
+  * Gradient band masks cached per scope: they depend only on the gradient, never the radii, so an
+- * animating radius reuses them — their runtime-shader snapshots are the only expensive nodes in
+- * the stack rebuild.
++ * animating radius reuses them. The terminal additionally depends on the blend,
++ * noise amplitude, and whether the sharp end coincides with the base.
+  */
+ private class ProgressiveMaskCache {
++    var table: BitmapShader? = null
++    var exp = -1
+     var ax = Float.NaN
+     var ay = Float.NaN
+     var projFull = Float.NaN
+@@ -52,6 +84,10 @@ private class ProgressiveMaskCache {
+ 
+     /** Uniform-free unpremul pass chained after the unmasked base blur; built once per scope. */
+     var unpremul: android.graphics.RenderEffect? = null
++    var terminal: android.graphics.RenderEffect? = null
++    var colors: BlurColors? = null
++    var noise = 0f
++    var foldedSharp = false
+ }
+ 
+ // A runtime shader binds one source child here, so the stack is a blend-mode DAG instead: masked
+@@ -74,25 +110,47 @@ internal actual fun progressiveStackEffect(
+     preEffect: RenderEffect?,
+     postEffect: RenderEffect?,
+     nativeSharpEnd: Boolean,
+-): RenderEffect? {
++): RenderEffect? = ProgressiveStack(
++    sigma0X, sigma0Y, sigma1X, sigma1Y, sigma2X, sigma2Y,
++    ax, ay, projFull, projZero, curve, preEffect, postEffect, nativeSharpEnd,
++    exp = scope.downscaleFactor.countTrailingZeroBits(),
++).buildEffect(scope)
++
++internal actual fun ProgressiveStack.buildEffect(scope: BackdropEffectScopeImpl): RenderEffect {
+     val masks = scope.progressiveMaskScratch as? ProgressiveMaskCache
+         ?: ProgressiveMaskCache().also { scope.progressiveMaskScratch = it }
++    val useTable = postBlend != null && curve != 1f
++    val layout = if (useTable) "Table" else "Direct"
++    val scale = 1 shl exp
++    fun RuntimeShader.bindGradient() {
++        setFloatUniform("in_gradAxis", ax, ay)
++        setFloatUniform("in_gradBand", projFull, projZero)
++        setFloatUniform("in_curve", curve)
++        masks.table?.let { asAndroidRuntimeShader().setInputBuffer("rampTable", it) }
++    }
+     if (masks.ax != ax || masks.ay != ay || masks.projFull != projFull ||
+-        masks.projZero != projZero || masks.curve != curve
++        masks.projZero != projZero || masks.curve != curve || masks.exp != exp ||
++        (masks.table != null) != useTable
+     ) {
+-        val mask = scope.obtainRuntimeShader("ProgLevelMask", PROGRESSIVE_LEVEL_MASK_SHADER)
+-        mask.setFloatUniform("in_gradAxis", ax, ay)
+-        mask.setFloatUniform("in_gradBand", projFull, projZero)
+-        mask.setFloatUniform("in_curve", curve)
+-        val androidMask = mask.asAndroidRuntimeShader()
+-
+-        // createRuntimeShaderEffect snapshots uniforms, so re-setting them between creations is safe.
++        masks.table = when {
++            !useTable -> null
++            masks.table == null || masks.curve != curve -> curveTable(curve)
++            else -> masks.table
++        }
++        masks.terminal = null
++        masks.colors = null
+         fun bandMask(level: Float, slope: Float): android.graphics.RenderEffect {
++            val mask = scope.obtainRuntimeShader(
++                "ProgMask${layout}_d${scale}_${level}_$slope",
++                if (useTable) TABLE_LEVEL_MASK_SHADER else PROGRESSIVE_LEVEL_MASK_SHADER,
++            )
++            mask.bindGradient()
+             mask.setFloatUniform("in_level", level)
+             mask.setFloatUniform("in_slope", slope)
+-            return android.graphics.RenderEffect.createRuntimeShaderEffect(androidMask, "child")
++            return android.graphics.RenderEffect.createRuntimeShaderEffect(mask.asAndroidRuntimeShader(), "child")
+         }
+ 
++        masks.exp = exp
+         masks.level2 = bandMask(2f, 3f)
+         masks.level1 = bandMask(1f, 3f)
+         masks.ramp = bandMask(1f, 1f)
+@@ -141,7 +199,8 @@ internal actual fun progressiveStackEffect(
+     }
+     stack = android.graphics.RenderEffect.createBlendModeEffect(stack, maskedLevel(sigma1X, sigma1Y, masks.level2), BlendMode.SRC_OVER)
+     stack = android.graphics.RenderEffect.createBlendModeEffect(stack, maskedLevel(sigma0X, sigma0Y, masks.level1), BlendMode.SRC_OVER)
+-    if (nativeSharpEnd) {
++    val foldSharp = postBlend != null && nativeSharpEnd && base === pre
++    if (nativeSharpEnd && !foldSharp) {
+         // The rising-masked (pre-chained) source ≡ the composite's last mix segment; its
+         // smoothstep stays complementary to the level masks.
+         val sharpLevel = if (pre == null) {
+@@ -158,5 +217,28 @@ internal actual fun progressiveStackEffect(
+         )
+         stack = android.graphics.RenderEffect.createBlendModeEffect(stack, postBranch, BlendMode.SRC_OVER)
+     }
++    // Lab is nonlinear: applying it to the levels before SRC_OVER would change the
++    // result. A single live child requires a terminal here. Fuse the continuous
++    // ramp, all color layers and optional dither, without a second stack branch.
++    if (postBlend != null) {
++        val cached = masks.terminal
++        val terminal = if (cached != null && masks.colors == postBlend &&
++            masks.noise == dither && masks.foldedSharp == foldSharp
++        ) {
++            cached
++        } else {
++            val shaders = if (useTable) tableShaders else terminalShaders
++            val shader = obtainBlendShader(scope, shaders, "Terminal$layout")
++            shader.bindGradient()
++            shader.setFloatUniform("in_foldSharp", if (foldSharp) 1f else 0f)
++            android.graphics.RenderEffect.createRuntimeShaderEffect(shader.asAndroidRuntimeShader(), "child").also {
++                masks.terminal = it
++                masks.colors = postBlend
++                masks.noise = dither
++                masks.foldedSharp = foldSharp
++            }
++        }
++        stack = android.graphics.RenderEffect.createChainEffect(terminal, stack)
++    }
+     return stack.asComposeRenderEffect()
+ }
+diff --git a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/BackdropEffects.kt b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/BackdropEffects.kt
+index b4e79f6..702a15e 100644
+--- a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/BackdropEffects.kt
++++ b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/BackdropEffects.kt
+@@ -7,12 +7,12 @@ import androidx.compose.ui.geometry.Size
+ import androidx.compose.ui.graphics.RenderEffect
+ import androidx.compose.ui.graphics.colorspace.ColorSpaces
+ import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_EXTENDED
+-import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_EXTENDED_RAMP
+ import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_STANDARD
+-import io.github.suqi8.coui.kmp.blur.internal.BLEND_MODE_SHADER_STANDARD_RAMP
+ import io.github.suqi8.coui.kmp.blur.internal.BLUR_KERNEL_REACH
+ import io.github.suqi8.coui.kmp.blur.internal.BLUR_RADIUS_TO_SIGMA
+ import io.github.suqi8.coui.kmp.blur.internal.PROGRESSIVE_LEVEL_FRACTION_1
++import io.github.suqi8.coui.kmp.blur.internal.ProgressiveBlendShaders
++import io.github.suqi8.coui.kmp.blur.internal.ProgressiveStack
+ import io.github.suqi8.coui.kmp.blur.internal.adjustedVarianceForExp
+ import io.github.suqi8.coui.kmp.blur.internal.chain
+ import io.github.suqi8.coui.kmp.blur.internal.computeDownScaleBlend
+@@ -293,31 +293,20 @@ internal fun obtainBlendColorsEffect(scope: BackdropEffectScopeImpl, colors: Blu
+     }
+ }
+ 
+-/**
+- * The progressive composite's folded post pass: [obtainBlendColorsEffect]'s blend chain with the
+- * result ramp-mixed over the untouched source inside the same pass, so the stack below is
+- * evaluated exactly once. Band inputs are in the stack's downscaled, padded space. Uncached —
+- * the caller's stack cache holds the assembled effect.
+- */
+-internal fun buildRampBlendColorsEffect(
++/** The layout key separates single-child DAG terminals from four-child composites. */
++internal fun ProgressiveStack.obtainBlendShader(
+     scope: BackdropEffectScopeImpl,
+-    colors: BlurColors,
+-    ax: Float,
+-    ay: Float,
+-    projFull: Float,
+-    projZero: Float,
+-    curve: Float,
+-): RenderEffect {
+-    val needsExtended = colors.needsExtendedBlend()
+-    val shader = scope.obtainRuntimeShader(
+-        if (needsExtended) "MiBlendModesExtRamp" else "MiBlendModesStdRamp",
+-        if (needsExtended) BLEND_MODE_SHADER_EXTENDED_RAMP else BLEND_MODE_SHADER_STANDARD_RAMP,
+-    )
+-    shader.setBlendLayerUniforms(scope, colors, needsExtended)
+-    shader.setFloatUniform("in_gradAxis", ax, ay)
+-    shader.setFloatUniform("in_gradBand", projFull, projZero)
+-    shader.setFloatUniform("in_curve", curve)
+-    return createRuntimeShaderEffect(shader, "child")
++    shaders: ProgressiveBlendShaders,
++    layout: String,
++): RuntimeShader {
++    val colors = requireNotNull(postBlend)
++    val extended = colors.needsExtendedBlend()
++    val noise = dither > 0f
++    val key = "Prog${layout}_d${1 shl exp}_ext${extended}_noise$noise"
++    return scope.obtainRuntimeShader(key, shaders[extended, noise]).apply {
++        setBlendLayerUniforms(scope, colors, extended)
++        if (noise) setFloatUniform("noise_coeff", dither)
++    }
+ }
+ 
+ private fun BlurColors.needsExtendedBlend(): Boolean {
+diff --git a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/DrawBackdropModifier.kt b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/DrawBackdropModifier.kt
+index c9fe816..804b56b 100644
+--- a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/DrawBackdropModifier.kt
++++ b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/DrawBackdropModifier.kt
+@@ -643,6 +643,8 @@ private class DrawBackdropNode(
+     private var cachedStackPre: RenderEffect? = null
+     private var cachedStackPost: RenderEffect? = null
+     private var cachedStackPostBlend: BlurColors? = null
++    private var cachedStackExp = -1
++    private var cachedStackPadding = Float.NaN
+     private var cachedStackDither = Float.NaN
+ 
+     // Dither/noise pass chained after the assembled stack, cached on its coefficient. exp > 0:
+@@ -900,6 +902,8 @@ private class DrawBackdropNode(
+             cachedStackRadiusY == rY &&
+             cachedStackW == paddedW &&
+             cachedStackH == paddedH &&
++            cachedStackExp == scope.cachedProgExp &&
++            cachedStackPadding == scope.padding &&
+             cachedStackGradient == gradient &&
+             cachedStackPre === pre &&
+             cachedStackPost === post &&
+@@ -923,14 +927,17 @@ private class DrawBackdropNode(
+                 post,
+                 postBlend,
+                 scope,
++                dither = if (postBlend != null) ditherCoeff else 0f,
+             )?.let { built ->
+-                if (ditherCoeff > 0f) built.chain(obtainStackDitherEffect(ditherCoeff)) else built
++                if (postBlend == null && ditherCoeff > 0f) built.chain(obtainStackDitherEffect(ditherCoeff)) else built
+             }?.also {
+                 cachedStackEffect = it
+                 cachedStackRadiusX = rX
+                 cachedStackRadiusY = rY
+                 cachedStackW = paddedW
+                 cachedStackH = paddedH
++                cachedStackExp = scope.cachedProgExp
++                cachedStackPadding = scope.padding
+                 cachedStackGradient = gradient
+                 cachedStackPre = pre
+                 cachedStackPost = post
+@@ -1160,7 +1167,10 @@ private class DrawBackdropNode(
+         cachedStackPre = null
+         cachedStackPost = null
+         cachedStackPostBlend = null
++        cachedStackExp = -1
++        cachedStackPadding = Float.NaN
+         cachedStackDither = Float.NaN
++        effectScope.progressiveMaskScratch = null
+         stackDitherEffect = null
+         stackDitherCoeff = Float.NaN
+         stackDitherChained = false
+diff --git a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/BlurEffect.kt b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/BlurEffect.kt
+index bb64dc2..98c4d74 100644
+--- a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/BlurEffect.kt
++++ b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/BlurEffect.kt
+@@ -7,7 +7,6 @@ import androidx.compose.ui.geometry.Size
+ import androidx.compose.ui.graphics.RenderEffect
+ import io.github.suqi8.coui.kmp.blur.BackdropEffectScopeImpl
+ import io.github.suqi8.coui.kmp.blur.BlurColors
+-import io.github.suqi8.coui.kmp.blur.buildRampBlendColorsEffect
+ import kotlin.math.PI
+ import kotlin.math.abs
+ import kotlin.math.cos
+@@ -206,6 +205,30 @@ internal fun createProgressiveBlurEffect(
+     return effect
+ }
+ 
++/** Explicit build inputs. A recorded blend can have been moved into a general post chain
++ * by the caller, so reading it back from the mutable effect scope would apply it twice. */
++internal class ProgressiveStack(
++    val sigma0X: Float,
++    val sigma0Y: Float,
++    val sigma1X: Float,
++    val sigma1Y: Float,
++    val sigma2X: Float,
++    val sigma2Y: Float,
++    val ax: Float,
++    val ay: Float,
++    val projFull: Float,
++    val projZero: Float,
++    val curve: Float,
++    val preEffect: RenderEffect?,
++    val postEffect: RenderEffect?,
++    val nativeSharpEnd: Boolean,
++    val exp: Int,
++    val postBlend: BlurColors? = null,
++    val dither: Float = 0f,
++)
++
++internal expect fun ProgressiveStack.buildEffect(scope: BackdropEffectScopeImpl): RenderEffect
++
+ /**
+  * Converts radii + gradient into the [progressiveStackEffect] inputs: per-level box-compensated
+  * sigmas in the downscaled layer's space and the band in downscaled, padded px. Zero radii are
+@@ -216,8 +239,7 @@ internal fun createProgressiveBlurEffect(
+  * native source (`nativeSharpEnd`, see [progressiveStackEffect]) — the caller skips the sharp
+  * overlay entirely.
+  *
+- * [postBlend] is the recorded blend-only post chain, folded in as a single ramp-mixing pass
+- * chained after the stack ([buildRampBlendColorsEffect]) so the stack is evaluated exactly once;
++ * [postBlend] is fused into the platform's last shader along with [dither].
+  * [postEffect] is the general branch form and at most one of the two is non-null.
+  */
+ internal fun createProgressiveStackEffect(
+@@ -235,6 +257,7 @@ internal fun createProgressiveStackEffect(
+     postEffect: RenderEffect?,
+     postBlend: BlurColors?,
+     scope: BackdropEffectScopeImpl,
++    dither: Float = 0f,
+ ): RenderEffect? {
+     val downScale = 1 shl exp
+     val sigmaX = radiusX.coerceAtLeast(0f) * BLUR_RADIUS_TO_SIGMA
+@@ -261,8 +284,7 @@ internal fun createProgressiveStackEffect(
+     }
+ 
+     val clampedCurve = curve.coerceIn(0.05f, 20f)
+-    val stack = progressiveStackEffect(
+-        scope,
++    return ProgressiveStack(
+         levelSigma(sigmaX, PROGRESSIVE_LEVEL_FRACTION_0),
+         levelSigma(sigmaY, PROGRESSIVE_LEVEL_FRACTION_0),
+         levelSigma(sigmaX, PROGRESSIVE_LEVEL_FRACTION_1),
+@@ -277,12 +299,10 @@ internal fun createProgressiveStackEffect(
+         preEffect,
+         postEffect,
+         nativeSharpEnd = exp == 0,
+-    ) ?: return null
+-    return if (postBlend != null) {
+-        stack.chain(buildRampBlendColorsEffect(scope, postBlend, ax, ay, projFull, projZero, clampedCurve))
+-    } else {
+-        stack
+-    }
++        exp = exp,
++        postBlend = postBlend,
++        dither = dither,
++    ).buildEffect(scope)
+ }
+ 
+ /**
+@@ -363,7 +383,7 @@ internal fun createProgressiveSharpOverlayEffect(
+         val tap = progressiveLoopTapBound(maxRadius)
+         val variant = if (masked) "_m" else ""
+         val shader = scope.obtainRuntimeShader(
+-            "ProgSharpLoop_${axis}_t$tap$variant",
++            "ProgSharpLoop_${axis}_d${1 shl exp}_t$tap$variant",
+             progressiveBlurShaderForTap(tap, masked),
+         ).apply {
+             setFloatUniform("in_maxCoord", bandW - 0.5f, bandH - 0.5f)
+@@ -392,7 +412,7 @@ internal fun createProgressiveSharpOverlayEffect(
+         hasV -> loopPass("V", maxRadiusY, 0f, 1f, masked = true)
+ 
+         else -> {
+-            val mask = scope.obtainRuntimeShader("ProgSharpRamp", PROGRESSIVE_LEVEL_MASK_SHADER).apply {
++            val mask = scope.obtainRuntimeShader("ProgSharpRamp_d${1 shl exp}", PROGRESSIVE_LEVEL_MASK_SHADER).apply {
+                 setFloatUniform("in_gradAxis", ax, ay)
+                 setFloatUniform("in_gradBand", projFull - originProj, projZero - originProj)
+                 setFloatUniform("in_curve", clampedCurve)
+diff --git a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt
+index f22cfca..b3a3295 100644
+--- a/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt
++++ b/coui-blur/src/commonMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/Shaders.kt
+@@ -166,6 +166,18 @@ internal const val PROGRESSIVE_LEVEL_FRACTION_0 = 1.0f
+ internal const val PROGRESSIVE_LEVEL_FRACTION_1 = 0.4f
+ internal const val PROGRESSIVE_LEVEL_FRACTION_2 = 0.13f
+ 
++private const val GRADIENT_SHADER = """
++    uniform float2 in_gradAxis;
++    uniform float2 in_gradBand;
++    uniform float in_curve;
++
++    float gradient(float2 xy) {
++        float p = dot(xy, in_gradAxis);
++        float raw = clamp((p - in_gradBand.x) / (in_gradBand.y - in_gradBand.x), 0.0, 1.0);
++        return in_curve == 1.0 ? raw : pow(raw, in_curve);
++    }
++"""
++
+ /**
+  * Multi-level progressive composite (Skiko multi-child runtime shader): three graduated Gaussian
+  * levels ([blur0] strongest … [blur2] lightest) interpolated along the gradient so the blur
+@@ -180,34 +192,22 @@ internal const val PROGRESSIVE_LEVEL_FRACTION_2 = 0.13f
+  * downscale's texel size). Must stay in lockstep with [PROGRESSIVE_LEVEL_MASK_SHADER]'s weight
+  * smoothstep — `s(1 − x) = 1 − s(x)` is what keeps the Android DAG identical to this mix chain.
+  */
+-internal const val PROGRESSIVE_COMPOSITE_SHADER = """
++private const val COMPOSITE_LEVELS = """
+     uniform shader clearChild;
+     uniform shader blur0;
+     uniform shader blur1;
+     uniform shader blur2;
+-    uniform float2 in_gradAxis;
+-    uniform float2 in_gradBand;
+-    uniform float in_curve;
+-
+-    half4 main(float2 xy) {
+-        float p = dot(xy, in_gradAxis);
+-        float raw = clamp((p - in_gradBand.x) / (in_gradBand.y - in_gradBand.x), 0.0, 1.0);
+-        raw = pow(raw, in_curve);
++    half4 compositeLevels(float2 xy, float raw) {
+         // raw: 0 at the full-strength end, 1 at the clear end. Walk the level stack
+         // [blur0 -> blur1 -> blur2 -> sharp] so blur strength decreases continuously.
+         float pos = raw * 3.0;
+         half4 color;
+         if (pos < 1.0) {
+-            float f = pos * pos * (3.0 - 2.0 * pos);
+-            color = mix(blur0.eval(xy), blur1.eval(xy), f);
++            color = mixSegment(blur0.eval(xy), blur1.eval(xy), 1.0 - pos);
+         } else if (pos < 2.0) {
+-            float f = pos - 1.0;
+-            f = f * f * (3.0 - 2.0 * f);
+-            color = mix(blur1.eval(xy), blur2.eval(xy), f);
++            color = mixSegment(blur1.eval(xy), blur2.eval(xy), 2.0 - pos);
+         } else {
+-            float f = pos - 2.0;
+-            f = f * f * (3.0 - 2.0 * f);
+-            color = mix(blur2.eval(xy), clearChild.eval(xy), f);
++            color = mixSegment(clearChild.eval(xy), blur2.eval(xy), pos - 2.0);
+         }
+         // Unpremul terminator (same rationale as buildBlurShader): the native level blurs mix
+         // the padding ring's transparency into the edges; without renormalizing to opaque, the
+@@ -219,6 +219,35 @@ internal const val PROGRESSIVE_COMPOSITE_SHADER = """
+     }
+ """
+ 
++private const val MIX_SEGMENT = """
++    half4 mixSegment(half4 front, half4 back, float w) {
++        return mix(back, front, w * w * (3.0 - 2.0 * w));
++    }
++"""
++
++// Lab amplifies even a one-code change in its input. Match the DAG's N32
++// mask and SRC_OVER stores in registers before the nonlinear operation.
++// Translucent padding still needs the original premultiplied interpolation
++// and the subsequent unpremul terminator.
++private const val BLEND_SEGMENT = """
++    uniform float in_flatEnd;
++    half4 roundN32(float4 c) {
++        return half4(floor(c * 255.0 + 0.5) / 255.0);
++    }
++    half4 mixSegment(half4 front, half4 back, float w) {
++        w = w * w * (3.0 - 2.0 * w);
++        if (front.a < 1.0 || back.a < 1.0) return mix(back, front, w);
++        half4 mask = roundN32(float4(front) * w);
++        return roundN32(float4(mask) + float4(back) * (1.0 - float(mask.a)));
++    }
++"""
++
++internal const val PROGRESSIVE_COMPOSITE_SHADER = GRADIENT_SHADER + MIX_SEGMENT + COMPOSITE_LEVELS + """
++    half4 main(float2 xy) {
++        return compositeLevels(xy, gradient(xy));
++    }
++"""
++
+ /**
+  * Renormalizes a premultiplied blur result to opaque — [buildBlurShader]'s unpremul terminator as
+  * a standalone pass. Chained after the Android progressive stack's unmasked base blur, the one
+@@ -251,18 +280,13 @@ internal const val UNPREMUL_SHADER = """
+  * blurs mix in the padding ring's transparency), folded in here to save a pass; a no-op for the
+  * already-opaque children of the other mask uses.
+  */
+-internal const val PROGRESSIVE_LEVEL_MASK_SHADER = """
++private const val LEVEL_MASK = """
+     uniform shader child;
+-    uniform float2 in_gradAxis;
+-    uniform float2 in_gradBand;
+-    uniform float in_curve;
+     uniform float in_level;
+     uniform float in_slope;
+ 
+     half4 main(float2 xy) {
+-        float p = dot(xy, in_gradAxis);
+-        float raw = clamp((p - in_gradBand.x) / (in_gradBand.y - in_gradBand.x), 0.0, 1.0);
+-        raw = pow(raw, in_curve);
++        float raw = gradient(xy);
+         float w = clamp(in_level - raw * in_slope, 0.0, 1.0);
+         w = w * w * (3.0 - 2.0 * w);
+         half4 c = child.eval(xy);
+@@ -273,6 +297,36 @@ internal const val PROGRESSIVE_LEVEL_MASK_SHADER = """
+     }
+ """
+ 
++internal const val PROGRESSIVE_LEVEL_MASK_SHADER = GRADIENT_SHADER + LEVEL_MASK
++
++// Android can bind a static data shader alongside its one live RenderEffect input.
++// Sample one interval, interpolating its endpoints in float (no texture filtering
++// across packed bytes). The host takes matching powers of two out of the exponent
++// for steep curves near zero. Linear gradients need no texture or SFU at all.
++internal const val RAMP_INTERVALS = 4096
++internal const val TABLE_GRADIENT = """
++    uniform shader rampTable;
++    uniform float2 in_gradAxis;
++    uniform float2 in_gradBand;
++    uniform float in_curve;
++
++    float gradient(float2 xy) {
++        float p = dot(xy, in_gradAxis);
++        float t = clamp((p - in_gradBand.x) / (in_gradBand.y - in_gradBand.x), 0.0, 1.0);
++        if (t == 0.0 || t == 1.0) return t;
++        if (in_curve < 1.0) t = sqrt(t);
++        if (in_curve < 0.5) t = sqrt(t);
++        if (in_curve < 0.25) t = sqrt(t);
++        if (in_curve < 0.125) t = sqrt(t);
++        if (in_curve < 0.0625) t = sqrt(t);
++        float u = t * $RAMP_INTERVALS.0;
++        float i = min(floor(u), $RAMP_INTERVALS.0 - 1.0);
++        float3 bytes = floor(float3(rampTable.eval(float2(i + 0.5, 0.5)).rgb) * 255.0 + 0.5);
++        return (bytes.r * 256.0 + bytes.g + (u - i) * bytes.b) / 32767.0;
++    }
++"""
++internal const val TABLE_LEVEL_MASK_SHADER = TABLE_GRADIENT + LEVEL_MASK
++
+ /**
+  * Brightness / contrast / saturation adjustment.
+  *
+@@ -319,18 +373,16 @@ internal const val COLOR_CONTROLS_SHADER = """
+ """
+ 
+ /** Noise dithering shader — 3-channel pseudo-random anti-banding. */
+-internal const val NOISE_DITHER_SHADER = """
+-    uniform shader child;
++private const val DITHER_FUNCTION = """
+     uniform float noise_coeff;
+ 
+-    half4 main(float2 xy) {
++    half4 ditherColor(half4 color, float2 xy) {
+         float3 d = float3(
+             dot(xy, float2(6.9898, 78.233)),
+             dot(xy, float2(7.9898, 78.233)),
+             dot(xy, float2(8.9898, 78.233))
+         );
+         float3 n = (fract(sin(d) * float3(43734.5453, 43745.5453, 43767.5453)) - 0.5) * noise_coeff;
+-        half4 color = child.eval(xy);
+         color.rg += half2(n.x);
+         color.rb += half2(n.y);
+         color.gb += half2(n.z);
+@@ -338,6 +390,13 @@ internal const val NOISE_DITHER_SHADER = """
+     }
+ """
+ 
++internal const val NOISE_DITHER_SHADER = DITHER_FUNCTION + """
++    uniform shader child;
++    half4 main(float2 xy) {
++        return ditherColor(child.eval(xy), xy);
++    }
++"""
++
+ /** 2× downsample — 4-tap ±0.25 dual-filter, 9-tap tent footprint. */
+ internal const val DOWNSAMPLE_2X_SHADER = """
+     uniform shader child;
+@@ -526,18 +585,79 @@ internal val BLOOM_STROKE_SHADER_DUAL: String = buildBloomStrokeShader(dualPeak
+  * The standard family is the common case — keeping it lean lifts move-GPU occupancy on
+  * Adreno / Mali where Lab path register pressure otherwise capped warp parallelism.
+  */
+-internal fun buildBlendModeShader(includeExtended: Boolean, rampMix: Boolean = false): String = buildString {
++internal fun buildBlendModeShader(includeExtended: Boolean, rampMix: Boolean = false): String =
++    buildBlendShader(includeExtended, if (rampMix) GRADIENT_SHADER else null)
++
++private fun buildBlendShader(
++    includeExtended: Boolean,
++    gradient: String?,
++    composite: Boolean = false,
++    dither: Boolean = false,
++    dagTerminal: Boolean = false,
++): String = buildString {
++    if (composite) {
++        append(BLEND_SEGMENT)
++        append(COMPOSITE_LEVELS)
++    } else {
++        append("uniform shader child;\n")
++    }
+     append(BLEND_MODE_SHADER_HEADER)
+     if (includeExtended) append(BLEND_MODE_SHADER_EXTENDED_HELPERS)
+-    if (rampMix) append(BLEND_MODE_SHADER_RAMP_UNIFORMS)
+-    append(
+-        when {
+-            rampMix && includeExtended -> BLEND_MODE_SHADER_MAIN_EXTENDED_RAMP
+-            rampMix -> BLEND_MODE_SHADER_MAIN_STANDARD_RAMP
+-            includeExtended -> BLEND_MODE_SHADER_MAIN_EXTENDED
+-            else -> BLEND_MODE_SHADER_MAIN_STANDARD
+-        },
+-    )
++    append(if (includeExtended) BLEND_EXTENDED else BLEND_STANDARD)
++    if (gradient == null) {
++        append("half4 main(float2 xy) { return blendLayers(child.eval(xy)); }")
++        return@buildString
++    }
++    append(gradient)
++    if (dither) append(DITHER_FUNCTION)
++    if (dagTerminal) append(DAG_TERMINAL_SOURCE)
++    val source = when {
++        // Downscaled: avoid rounding a fictitious transition from blur2 to itself.
++        composite -> "compositeLevels(xy, in_flatEnd > 0.0 ? min(raw, 2.0 / 3.0) : raw)"
++        dagTerminal -> "terminalSource(xy, raw)"
++        else -> "child.eval(xy)"
++    }
++    val result = if (dither) "ditherColor(src, xy)" else "src"
++    append("""
++    half4 main(float2 xy) {
++        float raw = gradient(xy);
++        half4 src = $source;
++        float w = 1.0 - raw;
++        if (w > 0.0) {
++            w = w * w * (3.0 - 2.0 * w);
++            src = mix(src, blendLayers(src), half(w));
++        }
++        return $result;
++    }
++""")
++}
++
++// When blur2 is the source, the sharp mask has support only where both
++// stronger masks are zero. Reconstruct its SRC_OVER even for translucent
++// inputs, without a separate mask render and blend node.
++private const val DAG_TERMINAL_SOURCE = """
++    uniform float in_foldSharp;
++    half4 terminalSource(float2 xy, float raw) {
++        half4 src = child.eval(xy);
++        float w = max(3.0 * raw - 2.0, 0.0);
++        if (in_foldSharp > 0.0 && w > 0.0 && src.a < 1.0) {
++            half4 sharp = src;
++            if (src.a > 0.0039) sharp = half4(src.rgb / src.a, 1.0);
++            sharp *= half(w * w * (3.0 - 2.0 * w));
++            src = sharp + src * (1.0 - sharp.a);
++        }
++        return src;
++    }
++"""
++
++/** Four lazy sources per input layout. Neither gradient parameters nor radii specialize the code. */
++internal class ProgressiveBlendShaders(composite: Boolean, gradient: String = GRADIENT_SHADER) {
++    private val variants = Array(4) { i ->
++        lazy { buildBlendShader(i and 1 != 0, gradient, composite, i and 2 != 0, dagTerminal = !composite) }
++    }
++
++    operator fun get(extended: Boolean, dither: Boolean): String =
++        variants[(if (extended) 1 else 0) + (if (dither) 2 else 0)].value
+ }
+ 
+ internal val BLEND_MODE_SHADER_STANDARD: String = buildBlendModeShader(includeExtended = false)
+@@ -547,8 +667,6 @@ internal val BLEND_MODE_SHADER_EXTENDED_RAMP: String = buildBlendModeShader(incl
+ 
+ /** Uniforms, standard mode helpers (0-28), and `doBlend` dispatch — shared by both families. */
+ private const val BLEND_MODE_SHADER_HEADER = """
+-    uniform shader child;
+-
+     uniform float layerCount;
+     uniform float blendModes[8];
+     uniform vec4 layerColors[8]; // premultiplied sRGB, set as flat float[32]
+@@ -557,15 +675,17 @@ private const val BLEND_MODE_SHADER_HEADER = """
+     // Standard blend modes (0-28) — premultiplied alpha
+     // ================================================================
+ 
+-    const half kMinNormalHalf = 0.00006103515625;
+-    const float kGuardedDivideEpsilon = 0.00000001;
++    // 2^-14 survives FP16 FTZ. Floor nonnegative divisors rather than biasing
++    // every quotient. Even the reciprocal at the floor is finite (16384).
++    const float kGuardedDivideEpsilon = 0.00006103515625;
++    const half kMinNormalHalf = half(kGuardedDivideEpsilon);
+ 
+     half guarded_divide(half n, half d) {
+-        return n / (d + kGuardedDivideEpsilon);
++        return n / max(d, kMinNormalHalf);
+     }
+ 
+     half3 guarded_divide(half3 n, half d) {
+-        return n / (d + kGuardedDivideEpsilon);
++        return n / max(d, kMinNormalHalf);
+     }
+ 
+     // Porter-Duff modes
+@@ -872,9 +992,11 @@ private const val BLEND_MODE_SHADER_EXTENDED_HELPERS = """
+         float y = (lab.x + 16.0) / 116.0;
+         float x = lab.y / 500.0 + y;
+         float z = y - lab.z / 200.0;
+-        y = pow(y, 3.0) > 0.008856 ? pow(y, 3.0) : (y - 16.0/116.0) / 7.787;
+-        x = pow(x, 3.0) > 0.008856 ? pow(x, 3.0) : (x - 16.0/116.0) / 7.787;
+-        z = pow(z, 3.0) > 0.008856 ? pow(z, 3.0) : (z - 16.0/116.0) / 7.787;
++        float3 v = float3(x, y, z);
++        float3 cube = v * v * v;
++        y = cube.y > 0.008856 ? cube.y : (y - 16.0/116.0) / 7.787;
++        x = cube.x > 0.008856 ? cube.x : (x - 16.0/116.0) / 7.787;
++        z = cube.z > 0.008856 ? cube.z : (z - 16.0/116.0) / 7.787;
+         float3 w = float3(95.047, 100.0, 108.883);
+         return float3(x * w.x, y * w.y, z * w.z);
+     }
+@@ -937,14 +1059,16 @@ private const val BLEND_MODE_SHADER_EXTENDED_HELPERS = """
+         src.rgb *= src.a; dst.rgb *= dst.a;
+         half3 c = max(half3(0.0), 1.0 - ((1.0 - dst.rgb) * dst.a + (1.0 - src.rgb) * src.a));
+         half a = src.a + dst.a * (1.0 - src.a);
+-        return half4(c / a, a);
++        if (a <= 0.0) return half4(0.0);
++        return half4(guarded_divide(c, a), a);
+     }
+ 
+     half4 blendPlusLighter(half4 src, half4 dst) {
+         src.rgb *= src.a; dst.rgb *= dst.a;
+         half3 c = min(src.rgb + dst.rgb, half3(1.0));
+         half a = src.a + (1.0 - src.a) * dst.a;
+-        return half4(c / a, a);
++        if (a <= 0.0) return half4(0.0);
++        return half4(guarded_divide(c, a), a);
+     }
+ 
+     // Color Adjustment (modes 201-203)
+@@ -999,26 +1123,8 @@ private const val BLEND_MODE_SHADER_EXTENDED_HELPERS = """
+     }
+ """
+ 
+-/** Ramp band uniforms + weight for the progressive composite's folded post pass. */
+-private const val BLEND_MODE_SHADER_RAMP_UNIFORMS = """
+-    uniform float2 in_gradAxis;
+-    uniform float2 in_gradBand;
+-    uniform float in_curve;
+-
+-    float rampWeight(float2 fragCoord) {
+-        float p = dot(fragCoord, in_gradAxis);
+-        float raw = clamp((p - in_gradBand.x) / (in_gradBand.y - in_gradBand.x), 0.0, 1.0);
+-        raw = pow(raw, in_curve);
+-        float w = 1.0 - raw;
+-        return w * w * (3.0 - 2.0 * w);
+-    }
+-
+-"""
+-
+-/** Flat `main` — standard family only, no unpremul/premul roundtrip. */
+-private const val BLEND_MODE_SHADER_MAIN_STANDARD = """
+-    half4 main(float2 fragCoord) {
+-        half4 currentColor = child.eval(fragCoord);
++private const val BLEND_STANDARD = """
++    half4 blendLayers(half4 currentColor) {
+         int count = int(layerCount);
+ 
+         for (int i = 0; i < 8; i++) {
+@@ -1031,65 +1137,11 @@ private const val BLEND_MODE_SHADER_MAIN_STANDARD = """
+     }
+ """
+ 
+-/** [BLEND_MODE_SHADER_MAIN_STANDARD] with the blended result ramp-mixed over the source. */
+-private const val BLEND_MODE_SHADER_MAIN_STANDARD_RAMP = """
+-    half4 main(float2 fragCoord) {
+-        half4 src = child.eval(fragCoord);
+-        half4 currentColor = src;
+-        int count = int(layerCount);
+-
+-        for (int i = 0; i < 8; i++) {
+-            if (i >= count) break;
+-            half4 layerColor = layerColors[i];
+-            int mode = int(blendModes[i]);
+-            currentColor = doBlend(mode, layerColor, currentColor);
+-        }
+-        return mix(src, currentColor, half(rampWeight(fragCoord)));
+-    }
+-"""
+-
+-/** [BLEND_MODE_SHADER_MAIN_EXTENDED] with the blended result ramp-mixed over the source. */
+-private const val BLEND_MODE_SHADER_MAIN_EXTENDED_RAMP = """
+-    half4 main(float2 fragCoord) {
+-        half4 src = child.eval(fragCoord);
++private const val BLEND_EXTENDED = """
++    half4 blendLayers(half4 src) {
+         float4 currentColor = float4(src);
+         int count = int(layerCount);
+ 
+-        for (int i = 0; i < 8; i++) {
+-            if (i >= count) break;
+-            half4 layerColor = layerColors[i];
+-            int mode = int(blendModes[i]);
+-            // Standard modes produce premultiplied result directly
+-            if (mode <= 28) {
+-                currentColor = float4(doBlend(mode, layerColor, half4(currentColor)));
+-            } else {
+-                // Unpremultiply for custom modes (they expect straight alpha)
+-                float bgA = currentColor.a;
+-                float3 bgStr = bgA > 0.0001 ? currentColor.rgb / bgA : float3(0.0);
+-                half lcA = layerColor.a;
+-                half3 lcStr = lcA > 0.0 ? layerColor.rgb / lcA : half3(0.0);
+-
+-                half4 bg = half4(half3(bgStr), half(bgA));
+-                half4 lc = half4(lcStr, lcA);
+-
+-                // getBlendModeColor handles alpha internally, returns unpremultiplied result
+-                half4 blended = getBlendModeColor(bg, bg, mode, lc);
+-
+-                // Re-premultiply
+-                float outA = float(blended.a);
+-                currentColor = float4(float3(blended.rgb) * outA, outA);
+-            }
+-        }
+-        return mix(src, half4(currentColor), half(rampWeight(fragCoord)));
+-    }
+-"""
+-
+-/** Branching `main` — extended family with unpremul/premul roundtrip for custom modes. */
+-private const val BLEND_MODE_SHADER_MAIN_EXTENDED = """
+-    half4 main(float2 fragCoord) {
+-        float4 currentColor = float4(child.eval(fragCoord));
+-        int count = int(layerCount);
+-
+         for (int i = 0; i < 8; i++) {
+             if (i >= count) break;
+             half4 layerColor = layerColors[i];
+diff --git a/coui-blur/src/skikoMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.skiko.kt b/coui-blur/src/skikoMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.skiko.kt
+index 1d4d8d7..c447062 100644
+--- a/coui-blur/src/skikoMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.skiko.kt
++++ b/coui-blur/src/skikoMain/kotlin/io/github/suqi8/coui/kmp/blur/internal/RenderEffectCompat.skiko.kt
+@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.RenderEffect
+ import androidx.compose.ui.graphics.asComposeRenderEffect
+ import androidx.compose.ui.graphics.skiaImageFilter
+ import io.github.suqi8.coui.kmp.blur.BackdropEffectScopeImpl
++import io.github.suqi8.coui.kmp.blur.obtainBlendShader
+ import io.github.suqi8.coui.kmp.shader.RuntimeShader
+ import io.github.suqi8.coui.kmp.shader.asSkikoRuntimeShader
+ import org.jetbrains.skia.BlendMode
+@@ -30,6 +31,8 @@ internal actual fun runtimeShaderEffect(
+     null,
+ ).asComposeRenderEffect()
+ 
++private val compositeShaders = ProgressiveBlendShaders(composite = true)
++
+ internal actual fun progressiveStackEffect(
+     scope: BackdropEffectScopeImpl,
+     sigma0X: Float,
+@@ -46,8 +49,21 @@ internal actual fun progressiveStackEffect(
+     preEffect: RenderEffect?,
+     postEffect: RenderEffect?,
+     nativeSharpEnd: Boolean,
+-): RenderEffect? {
+-    val shader = scope.obtainRuntimeShader("ProgComposite", PROGRESSIVE_COMPOSITE_SHADER).apply {
++): RenderEffect? = ProgressiveStack(
++    sigma0X, sigma0Y, sigma1X, sigma1Y, sigma2X, sigma2Y,
++    ax, ay, projFull, projZero, curve, preEffect, postEffect, nativeSharpEnd,
++    exp = scope.downscaleFactor.countTrailingZeroBits(),
++).buildEffect(scope)
++
++internal actual fun ProgressiveStack.buildEffect(scope: BackdropEffectScopeImpl): RenderEffect {
++    val shader = if (postBlend != null) {
++        obtainBlendShader(scope, compositeShaders, "CompositeBlend").apply {
++            setFloatUniform("in_flatEnd", if (nativeSharpEnd) 0f else 1f)
++        }
++    } else {
++        scope.obtainRuntimeShader("ProgComposite_d${1 shl exp}", PROGRESSIVE_COMPOSITE_SHADER)
++    }
++    shader.apply {
+         setFloatUniform("in_gradAxis", ax, ay)
+         setFloatUniform("in_gradBand", projFull, projZero)
+         setFloatUniform("in_curve", curve)
+@@ -76,7 +92,7 @@ internal actual fun progressiveStackEffect(
+         ),
+     )
+     if (postEffect != null) {
+-        val maskShader = scope.obtainRuntimeShader("ProgLevelMask", PROGRESSIVE_LEVEL_MASK_SHADER).apply {
++        val maskShader = scope.obtainRuntimeShader("ProgPostMask_d${1 shl exp}", PROGRESSIVE_LEVEL_MASK_SHADER).apply {
+             setFloatUniform("in_gradAxis", ax, ay)
+             setFloatUniform("in_gradBand", projFull, projZero)
+             setFloatUniform("in_curve", curve)
